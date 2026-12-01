@@ -106,7 +106,7 @@ Direct host ports provide a working fallback while LAN DNS remains unconfigured.
 
 1. [Agent-first core setup](../2026-11-12-earlier-task-history/agent-first-core-setup-plan.md): existing storage through a
    fully initialized and verified core stack.
-2. Encrypted storage provisioning (work item 003): optional guarded LUKS2 and
+2. Work item 003 (encrypted storage provisioning): optional guarded LUKS2 and
    ext4 preparation plus recovery artifacts.
 3. [Deep Homeflix operations](../../changes/deep-homeflix-operations/prd.md), issues
    #4–#13: stack contract, truthful verification, reliable discovery, fail-closed

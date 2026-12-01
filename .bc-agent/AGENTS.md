@@ -3,8 +3,6 @@
 Read this file before non-trivial work. Project knowledge lives in ordinary folders at the
 repository root so people can browse it; `.bc-agent/` holds agent mechanics only.
 
-Stages: now, next, later, unscheduled
-
 ## Where things go
 
 Paths are relative to the repository root. Skills look a role up in this table instead of
@@ -113,6 +111,12 @@ A work item is one feature or plan. Template: [templates/work-item.md](templates
   is a step in that work item. A standalone question that someone must investigate is a
   planned work item whose answer lands in `docs/research/`. One not worth an item yet is a
   line in `work/0-ideas.md`. Why: `work/` stays the single place that shows what is pending.
+
+- **`Stage:` is a scheduling horizon, not a status.** Every open item has a `Stage:` line under
+  `Done when:` naming one of the stages below. The folder stays the item's status; the stage
+  only orders items in the generated index after owner order and what an item unblocks.
+
+Stages: now, next, later, unscheduled
 
 Top kinds: security, bug, build, architecture
 
