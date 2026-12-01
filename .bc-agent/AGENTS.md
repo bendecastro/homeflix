@@ -3,6 +3,8 @@
 Read this file before non-trivial work. Project knowledge lives in ordinary folders at the
 repository root so people can browse it; `.bc-agent/` holds agent mechanics only.
 
+Stages: now, next, later, unscheduled
+
 ## Where things go
 
 Paths are relative to the repository root. Skills look a role up in this table instead of

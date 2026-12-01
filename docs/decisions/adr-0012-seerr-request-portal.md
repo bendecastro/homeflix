@@ -29,6 +29,6 @@ Jellyseerr and Overseerr have merged into Seerr; Jellyseerr 2.x is end-of-life:
 ## Consequences
 - Existing installs must back up, move and `chown` the config directory, update LAN DNS
   and bookmarks, and accept a one-way migration. Steps live in
-  [seerr-migration-plan.md](../../work/2-active/001-seerr-migration/migration-plan.md) and the user docs.
+  work item 001 (Seerr migration) and the user docs.
 - `latest` follows Seerr majors automatically; a breaking release can land on pull.
 - Discover, Networks/Studios browsing and the request flow are unchanged.
