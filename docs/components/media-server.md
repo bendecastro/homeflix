@@ -29,7 +29,8 @@ the prior private design package.
 - The family-facing "request a movie/show" front door; wires to Jellyfin + Radarr/Sonarr.
 
 Seerr is the shipped request portal ([ADR-0012](../../docs/decisions/adr-0012-seerr-request-portal.md));
-Overseerr is not shipped.
+Overseerr is not shipped. Seerr is deployed on the owner's host and `verify core` passed
+on 2026-12-01 (work item 001).
 
 ## Transcoding
 

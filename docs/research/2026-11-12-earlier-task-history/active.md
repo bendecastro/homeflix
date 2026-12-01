@@ -6,7 +6,7 @@ Updated: 2026-10-23
 
 ## In flight
 
-- **In progress:** [Seerr migration](../../../work/2-active/001-seerr-migration/migration-plan.md)
+- **In progress:** [Seerr migration](../../../work/3-done/2026-12/001-seerr-migration/migration-plan.md)
   ([ADR-0012](../../decisions/adr-0012-seerr-request-portal.md), Accepted).
   Repository steps 1–6 complete; owner deployment steps 7–13 remain pending.
   Fixture validation does not establish live Seerr API compatibility.

@@ -735,3 +735,9 @@ finished plans unchanged to `docs/research/2026-11-12-earlier-task-history/`. Op
 items 001–006 under `work/`; parking-lot ideas moved to `work/0-ideas.md`. `CONTEXT.md` stays
 the glossary. Old wiki rules carried into `.bc-agent/AGENTS.md` under Project rules;
 `tests/test_docs.py` now reads the moved files. `docs/changes/` left in place.
+
+## [2026-12-01] deploy | Seerr migration confirmed and closed
+
+Seerr had been running on the owner's host for 13 days, but work item 001 still showed steps
+7–13 open. `verify core` passed and the Seerr API showed the migrated requests and the
+Radarr/Sonarr connections, so the item moved to done.
