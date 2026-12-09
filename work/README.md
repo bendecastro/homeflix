@@ -3,7 +3,8 @@
 The pipeline of work items. The folder an item sits in is its status:
 
 - [`0-ideas.md`](0-ideas.md): undecided ideas, one line each.
-- [`1-planned/`](1-planned/): decided, not started.
+- [`1-drafts/`](1-drafts/): decided, not ready to start.
+- [`1-ready/`](1-ready/): fully planned, can start when blockers finish.
 - [`2-active/`](2-active/): in progress.
 - [`3-done/`](3-done/): finished, filed by month.
 - [`4-dropped/`](4-dropped/): dropped, with the reason.
@@ -17,13 +18,13 @@ The table below is generated: run `python3 .bc-agent/scripts/work_index.py` afte
 
 | # | Item | Folder | Waits on | Unblocks | Why | Steps |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | [004-harden-traefik-dashboard](1-planned/004-harden-traefik-dashboard.md) | planned | — | 006-remote-access | `docker-compose.yml` still runs Traefik with `--api.insecure=true`, which exposes an unauthenticated dashboard on :8080; it must be hardened before any exposur… | 0/2 |
-| 2 | [002-verify-core-on-disposable-host](1-planned/002-verify-core-on-disposable-host.md) | planned | — | — | core setup and the deep-operations program are fixture-accepted only; general Debian/Ubuntu host support must not be claimed before a real-host run. | 0/3 |
-| 3 | [005-image-update-policy](1-planned/005-image-update-policy.md) | planned | — | — | the stack runs `:latest` tags with Watchtower on a family box, so any pull can bring a breaking major release; the choice between auto-update and pinned tags w… | 0/2 |
-| 4 | [003-encrypted-storage](1-planned/003-encrypted-storage/plan.md) | planned | — | — | an agent should be able to validate existing storage, or provision one explicitly approved dedicated disk or partition as LUKS2 plus ext4 with automatic unlock… | 0/6 |
-| 5 | [006-remote-access](1-planned/006-remote-access.md) | planned | [004-harden-traefik-dashboard](1-planned/004-harden-traefik-dashboard.md) | — | Homeflix is LAN-only today; off-LAN household members cannot watch. | 0/3 |
+| 1 | [004-harden-traefik-dashboard](1-drafts/004-harden-traefik-dashboard.md) | draft | — | 006-remote-access | `docker-compose.yml` still runs Traefik with `--api.insecure=true`, which exposes an unauthenticated dashboard on :8080; it must be hardened before any exposur… | 0/2 |
+| 2 | [002-verify-core-on-disposable-host](1-drafts/002-verify-core-on-disposable-host.md) | draft | — | — | core setup and the deep-operations program are fixture-accepted only; general Debian/Ubuntu host support must not be claimed before a real-host run. | 0/3 |
+| 3 | [005-image-update-policy](1-drafts/005-image-update-policy.md) | draft | — | — | the stack runs `:latest` tags with Watchtower on a family box, so any pull can bring a breaking major release; the choice between auto-update and pinned tags w… | 0/2 |
+| 4 | [003-encrypted-storage](1-drafts/003-encrypted-storage/plan.md) | draft | — | — | an agent should be able to validate existing storage, or provision one explicitly approved dedicated disk or partition as LUKS2 plus ext4 with automatic unlock… | 0/6 |
+| 5 | [006-remote-access](1-drafts/006-remote-access.md) | draft | [004-harden-traefik-dashboard](1-drafts/004-harden-traefik-dashboard.md) | — | Homeflix is LAN-only today; off-LAN household members cannot watch. | 0/3 |
 
-- [Ideas](0-ideas.md): 10
+- [Ideas](0-ideas.md): 10, no review recorded
 - [Done](3-done/): 1
 - [Dropped](4-dropped/): 0
 <!-- work-index:end -->

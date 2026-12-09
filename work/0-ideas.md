@@ -1,7 +1,7 @@
 # Ideas
 
 Undecided ideas and observations, one line each, newest at the bottom. An idea that
-someone decides to do becomes a numbered work item in `1-planned/`; delete its line here.
+someone decides to do becomes a numbered work item in `1-drafts/`; delete its line here.
 
 - Music library (Lidarr + media-server music).
 - Photos / home-video library.

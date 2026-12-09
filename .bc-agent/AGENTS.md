@@ -10,7 +10,8 @@ assuming a path, so change a path here when the project keeps something elsewher
 
 | Role | Path | Notes |
 | --- | --- | --- |
-| work-planned | `work/1-planned/` | agreed work that has not started |
+| work-drafts | `work/1-drafts/` | decided work that is not ready to start |
+| work-ready | `work/1-ready/` | fully planned work an agent can start when its blockers are done |
 | work-active | `work/2-active/` | work in progress; several items may be active |
 | work-done | `work/3-done/` | finished work, always inside a `<year>-<month>/` folder such as `2026-03/` |
 | work-dropped | `work/4-dropped/` | abandoned work and rejected requests, with the reason |
