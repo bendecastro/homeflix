@@ -47,13 +47,21 @@ A work item is one feature or plan. Template: [templates/work-item.md](templates
   Asked to delete an item instead, move it anyway and write what you know, even if that is
   only "Dropped <date>; no reason given". Why: a deleted item frees its number for reuse, so
   older references to that number would point at a different item.
-- **Names are `<3-digit number>-<slug>`**, for example `012-search-ranking`. The next number
-  is the highest number in any stage folder, including the month folders under `3-done/`,
-  plus one. Why: a short number is easy to cite and survives a rename of the slug.
+- **Names are `<number>-<slug>`**, with three or more digits (for example `012-search-ranking`
+  and `1000-save-ranking`). Pad shorter numbers with leading zeroes. The next number is the
+  highest number in any status folder, including the month folders under `3-done/` and
+  `4-dropped/`, plus one. Why: a short number is easy to cite and survives a rename of the slug.
 - **Only the main checkout creates numbered items.** Working in a git worktree, add a line
   to `work/0-ideas.md` instead. Why: two worktrees cannot see each other's numbers and
   would pick the same one.
-- **A small item is one file; a large one is a folder** `NNN-slug/` holding `plan.md` (its
+- When a merge brings two items with the same number, use `git mv` to give the item that
+  landed later the next free number, then fix its `work/order.md` entry and links to it.
+  `work_index.py --check` rejects duplicate numbers across all open and closed folders.
+- After any merge touching `work/`, even without conflicts, regenerate from the merged item tree
+  with `python3 .bc-agent/scripts/work_index.py` and run it with `--check` before committing.
+  If `work/README.md` conflicts inside the generated markers, take either side of that block and
+  rerun the script instead of editing it by hand. Why: even a clean merge can leave the table stale.
+- **A small item is one file; a large one is a folder** `<number>-<slug>/` holding `plan.md` (its
   `## Steps` are the slices) and `requirements.md`, plus any evidence worth keeping. The folder
   moves as a whole. Why: everything about a feature stays in one place through its whole
   life, and the steps already are the slice map, so separate slice files would drift.

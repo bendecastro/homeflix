@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Write the pipeline table in work/README.md from the open work items.
 
-Usage: python3 .bc-agent/scripts/work_index.py [--check [--verbose] | --place | --json | --ideas-reminder] [work-dir]
+Usage: python3 .bc-agent/scripts/work_index.py [--check [--verbose] | --place | --json [--no-history] | --ideas-reminder] [work-dir]
 
 --json prints the work data of every item (all lifecycle folders) as one JSON object
 and writes nothing; the bc-setup-project skill's work-data.md lists its fields.
+--json --no-history reads only the working tree and makes no Git calls.
 --place applies --check's missing and wrong-tier item placements to work/order.md
 without reordering other entries. It reports each placement and refuses to write
 if the order has an error it cannot fix. With no order file it reports a no-op.
@@ -43,8 +44,8 @@ build, tests, architecture, performance, *, docs, chore, polish; legacy
 then ready before waiting, more open items transitively unblocked first, then
 the stage order from the `Stages:` line in `.bc-agent/AGENTS.md` (default: now,
 next, later, unscheduled; an item without a `Stage:` line sorts after every
-stage), then the name. A valid owner order is a fixed point: ranking by it
-reproduces it. `--check` writes nothing and exits 1 while the table is out of
+stage), then the item number and name. A valid owner order is a fixed point: ranking by it
+reproduces it. `--check` does not write the table and exits 1 while it is out of
 date, and, when work/order.md exists, while it leaves out an open item, lists
 an item on the wrong side of the ready/draft tier boundary, or lists an
 item above an item it is Blocked by. A dashboard that writes order.md lists
@@ -69,12 +70,16 @@ a warning otherwise. When one kind of warning applies to more than three items, 
 prints one line for that kind instead: the count, what is wrong, the item names and the fix
 once. `--verbose` prints every warning on its own line. Errors are never collapsed: they
 print one per line, after the warnings, so they end the output.
-Python 3.9 or later, standard library only.
+Python 3.9 or later, standard library only. The optional work-index.toml
+configuration for closeout and question checks requires Python 3.11 or later.
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import json
+import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -93,8 +98,9 @@ DEPENDENCIES_REQUIRED_FROM = "2026-11-28"
 START = "<!-- work-index:start -->"
 END = "<!-- work-index:end -->"
 COMMAND = "python3 .bc-agent/scripts/work_index.py"
-ITEM_NAME = re.compile(r"^\d{3}-")
-ORDER_LINE = re.compile(r"^[ \t]*(?P<number>[0-9]+)\.[ \t]+(?P<name>[0-9]{3}-[^ \t]+)[ \t]*$")
+ITEM_PREFIX = r"[0-9]{3,}-"
+ITEM_NAME = re.compile(rf"^{ITEM_PREFIX}")
+ORDER_LINE = re.compile(rf"^[ \t]*(?P<number>[0-9]+)\.[ \t]+(?P<name>{ITEM_PREFIX}[^ \t]+)[ \t]*$")
 MONTH = re.compile(r"^\d{4}-\d{2}$")
 # Closure validation follows bc-wiki-maintain; the scaffolded checker runs standalone.
 MONTH_FOLDER_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
@@ -115,19 +121,24 @@ HEADER_LINES = {"why": "Why", "done_when": "Done when", "stage": "Stage", "block
                 "held_by": "Held by", "built_by": "Built by", "planned_by": "Planned by",
                 "reviewed_by": "Reviewed by"}
 REPLANNING = re.compile(r"^(\S.*?)[ \t]+—[ \t]+decides:[ \t]*(owner|agent)$")
-ROUNDS = re.compile(r"^(\d+) blocking reviews?, (\d+) replans?$")
+ROUNDS = re.compile(r"^(\d+) blocking reviews?(?:, (\d+) replans?)?"
+                    r"(?:\s*\.)?(?:\s*(?:\([^)]*\)|\[[^\]]*\])\.?)?$")
 HELD_BY = re.compile(r"^(\S+) (\S+) since (\d{4}-\d{2}-\d{2} \d{2}:\d{2} (?:UTC|[+-]\d{2}:\d{2}))$")
 AGENT_TOKEN = r"[^\s,:·()\[\]{}<>]+"
 AGENT_ATTRIBUTION = re.compile(rf"(?:{AGENT_TOKEN} · )?{AGENT_TOKEN}(?::{AGENT_TOKEN})?")
 STEP = re.compile(r"^- \[([ xX])\] ?(.*)$")
-REVIEW = re.compile(r"^(approved|changes requested) by (\S.*?) (\d{4}-\d{2}-\d{2})$")
-GATE = re.compile(r"^(pass|fail) (\S.*?) at ([0-9a-f]{7,40}) (\d{4}-\d{2}-\d{2})$")
+REVIEW = re.compile(r"^(approved|changes requested) by (\S.*?)(?: at ([0-9a-f]{7,40})\.\.([0-9a-f]{7,40}))? (\d{4}-\d{2}-\d{2})$")
+GATE = re.compile(r"^(pass|fail) (\S.*?) at ([0-9a-f]{7,40})(?: \(tree ([0-9a-f]{7,40})\))? (\d{4}-\d{2}-\d{2})$")
+BASE = re.compile(r"^([0-9a-f]{7,40})$")
 SPENT = re.compile(r"^(.+?) active, (.+?) tokens, (.+?) \(estimated; (.+)\)$")
 SPENT_FORM = "Spent: <active time> active, <tokens> tokens, <cost> (estimated; <sources>)"
-STEP_RECORDS = {"review": ("Review", REVIEW, ("result", "reviewer", "date"),
-                           "Review: <approved | changes requested> by <reviewer> <YYYY-MM-DD>"),
-                "gate": ("Gate", GATE, ("result", "command", "commit", "date"),
-                         "Gate: <pass | fail> <command> at <commit> <YYYY-MM-DD>")}
+STEP_RECORDS = {"review": ("Review", REVIEW, ("result", "reviewer", "base", "commit", "date"),
+                           "Review: <approved | changes requested> by <reviewer> at <base>..<commit> <YYYY-MM-DD>"),
+                "gate": ("Gate", GATE, ("result", "command", "commit", "tree", "date"),
+                         "Gate: <pass | fail> <command> at <commit> [(tree <tree>)] <YYYY-MM-DD>"),
+                "base": ("Base", BASE, ("commit",), "Base: <commit>")}
+WORK_INDEX_CONFIG = ".bc-agent/work-index.toml"
+CLOSEOUT_CACHE = "work-index-closeout-cache"
 
 
 class WorkIndexError(Exception):
@@ -140,11 +151,12 @@ class StageError(WorkIndexError):
 
 class Finding(NamedTuple):
     """A `--check` warning. `kind` is (what is wrong for a group of items, the fix once); findings
-    of one kind collapse to one line when there are more than three. `text` is the full line
-    --verbose prints, as before; `item` is the name a collapsed line lists."""
+    of one kind collapse to one line when there are more than three. `item` is the name
+    a collapsed line lists, and `path` is relative to work/ when the finding names an item."""
     kind: tuple[str, str]
     item: str
-    text: str
+    path: str | None
+    message: str
 
 
 def item_name(rel: str) -> str:
@@ -157,7 +169,8 @@ def print_warnings(findings: list[Finding], verbose: bool) -> None:
     collapsed = set()
     for finding in findings:
         if verbose or counts[finding.kind] <= 3:
-            print(f"work-index: warning: {finding.text}", file=sys.stderr)
+            location = f"{finding.path} " if finding.path else ""
+            print(f"work-index: warning: {location}{finding.message}", file=sys.stderr)
         elif finding.kind not in collapsed:
             collapsed.add(finding.kind)
             names = [other.item for other in findings if other.kind == finding.kind]
@@ -238,14 +251,24 @@ def placement_key(item: dict, tier: int, stages: tuple[str, ...], kind_bands: tu
     return (replan_rank, k_rank, s_rank)
 
 
+def item_sort_key(name: str) -> tuple[int, str]:
+    return int(name.split("-", 1)[0]), name
+
+
 def entries(work: Path, folder: str) -> list[str]:
     path = work / folder
-    return sorted(entry.name for entry in path.iterdir() if is_item(entry)) if path.is_dir() else []
+    if not path.is_dir():
+        return []
+    return sorted((entry.name for entry in path.iterdir() if is_item(entry)
+                   and not (folder in ("3-done", "4-dropped") and is_month_folder(entry))), key=item_sort_key)
 
 
 def is_item(entry: Path) -> bool:
-    return bool(ITEM_NAME.match(entry.name)) and (
-        (entry.is_dir() and not MONTH.fullmatch(entry.name)) or (entry.is_file() and entry.suffix == ".md"))
+    return bool(ITEM_NAME.match(entry.name)) and (entry.is_dir() or (entry.is_file() and entry.suffix == ".md"))
+
+
+def is_month_folder(entry: Path) -> bool:
+    return entry.is_dir() and bool(MONTH.fullmatch(entry.name))
 
 
 def first_sentence(why: str) -> str:
@@ -294,6 +317,10 @@ def split_item_header(text: str) -> tuple[str, str]:
     return text[:end], text[end:]
 
 
+def blocker_names(blocked: str | None) -> list[str]:
+    return [] if not blocked or blocked == "nothing" else [b.strip() for b in blocked.split(",") if b.strip()]
+
+
 def read_item(work: Path, folder: str, name: str, stages: tuple[str, ...]) -> dict:
     rel = f"{folder}/{name}/plan.md" if (work / folder / name).is_dir() else f"{folder}/{name}"
     if not (work / rel).is_file():
@@ -307,10 +334,8 @@ def read_item(work: Path, folder: str, name: str, stages: tuple[str, ...]) -> di
     kind = kind_match.group(1).strip().lower() if kind_match else None
     why_match = re.search(r"^Why: (.+)$", text, re.M)
     why = first_sentence(why_match.group(1) if why_match else "")
-    parts = re.split(r"^## Steps$", text, maxsplit=1, flags=re.M)
-    steps = re.split(r"^## ", parts[1], maxsplit=1, flags=re.M)[0] if len(parts) > 1 else ""
-    done = len(re.findall(r"^- \[x\]", steps, re.M | re.I))
-    total = len(re.findall(r"^- \[[ x]\]", steps, re.M | re.I))
+    checks = [match[1] for line in (section(text, "Steps") or "").split("\n") if (match := STEP.match(line))]
+    total, done = len(checks), sum(check != " " for check in checks)
     blocked_match = re.search(r"^Blocked by:[ \t]*(.*)$", text, re.M)
     if not blocked_match or not blocked_match.group(1).strip():
         raise StageError(f"{rel}: missing Blocked by line (item names such as 012-search-ranking, or nothing)")
@@ -335,12 +360,13 @@ def read_item(work: Path, folder: str, name: str, stages: tuple[str, ...]) -> di
                          "remove the ready line until bc-plan-to-pipeline has replanned the item")
     marker = ((", replanning" if replanning else "") + (", waiting on owner" if waiting else "")
               or (", ready for agent" if legacy and ready else ""))
-    blockers = [] if blocked == "nothing" else [b.strip() for b in blocked.split(",") if b.strip()]
+    blockers = blocker_names(blocked)
     return {
         "blockers": blockers,
         "stage": stage, "kind": kind, "name": name.removesuffix(".md"), "path": rel, "folder": folder_label(folder),
         "status": folder_label(folder) + marker, "why": why, "steps": f"{done}/{total}" if total else "—",
         "ready": ready, "replanning": replanning, "waiting": waiting,
+        "all_steps_ticked": total > 0 and done == total,
     }
 
 
@@ -348,7 +374,7 @@ def archive_folders(work: Path, top: str) -> list[str]:
     """A status folder plus its month folders."""
     folders = [top]
     if (work / top).is_dir():
-        folders += [f"{top}/{m.name}" for m in (work / top).iterdir() if m.is_dir() and MONTH.match(m.name)]
+        folders += [f"{top}/{m.name}" for m in (work / top).iterdir() if is_month_folder(m)]
     return folders
 
 
@@ -390,10 +416,10 @@ def closed_item_errors(work: Path) -> list[str]:
         stage = work / status
         if not stage.is_dir():
             continue
-        for entry in sorted(stage.iterdir()):
+        for entry in sorted(stage.iterdir(), key=lambda p: item_sort_key(p.name) if ITEM_NAME.match(p.name) else (-1, p.name)):
             if entry.name.startswith("."):
                 continue
-            if is_item(entry):
+            if is_item(entry) and not is_month_folder(entry):
                 candidates = [entry]
             elif entry.is_dir():
                 candidates = [entry / name for name in entries(work, f"{status}/{entry.name}")]
@@ -416,6 +442,21 @@ def closed_item_errors(work: Path) -> list[str]:
                                   f"{status}/YYYY-MM/ using the item's closing month (01–12)")
                 if not body.is_file() or not outcome_filled(without_code(read_text(body))):
                     errors.append(f"{path}: write what happened, or why it was dropped, under ## Outcome")
+    return errors
+
+
+def duplicate_item_number_errors(work: Path) -> list[str]:
+    seen: dict[int, str] = {}
+    errors = []
+    folders = [*OPEN_FOLDERS, *archive_folders(work, "3-done"), *archive_folders(work, "4-dropped")]
+    for folder in folders:
+        for name in entries(work, folder):
+            number, _ = item_sort_key(name)
+            rel = f"{folder}/{name}/plan.md" if (work / folder / name).is_dir() else f"{folder}/{name}"
+            if number in seen:
+                errors.append(f"duplicate item number {number:03d}: {seen[number]} and {rel}")
+            else:
+                seen[number] = rel
     return errors
 
 
@@ -507,6 +548,26 @@ def blocker_name_errors(items: list[dict], closed: dict[str, str]) -> list[str]:
     return errors
 
 
+def dependency_maps(outgoing: dict[str, list[str]]) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    waits = {name: [b for b in names if b in outgoing] for name, names in outgoing.items()}
+    dependents: dict[str, list[str]] = {name: [] for name in outgoing}
+    for name in sorted(waits, key=item_sort_key):
+        for blocker in waits[name]:
+            dependents[blocker].append(name)
+    return waits, dependents
+
+
+def reachable(edges: dict[str, list[str]], start: str) -> set[str]:
+    visited = {start}
+    remaining = list(edges[start])
+    while remaining:
+        name = remaining.pop()
+        if name not in visited:
+            visited.add(name)
+            remaining.extend(edges[name])
+    return visited - {start}
+
+
 def order_items(work: Path, items: list[dict], stages: tuple[str, ...],
                 kind_bands: tuple[frozenset[str], ...] = DEFAULT_KIND_BANDS) -> list[dict]:
     open_items = {i["name"]: i for i in items}
@@ -515,21 +576,10 @@ def order_items(work: Path, items: list[dict], stages: tuple[str, ...],
     errors += blocker_name_errors(items, closed)
     if errors:
         raise WorkIndexError("\n".join(errors))
-    waits = {n: [b for b in i["blockers"] if b in open_items] for n, i in open_items.items()}
-    dependents: dict[str, list[str]] = {n: [] for n in open_items}
-    for n in sorted(open_items):
-        for b in waits[n]:
-            dependents[b].append(n)
+    waits, dependents = dependency_maps({name: item["blockers"] for name, item in open_items.items()})
     cycle = find_cycle(waits)
     if cycle:
         raise WorkIndexError(f"dependency cycle: {' -> '.join(cycle)}")
-
-    def reach(n: str, seen: set[str]) -> set[str]:
-        for d in dependents[n]:
-            if d not in seen:
-                seen.add(d)
-                reach(d, seen)
-        return seen
 
     tiers = item_tiers(open_items, waits)
 
@@ -537,7 +587,7 @@ def order_items(work: Path, items: list[dict], stages: tuple[str, ...],
         i = open_items[n]
         tier = tiers[n]
         replan_rank, k_rank, s_rank = placement_key(i, tier, stages, kind_bands)
-        return (tier, rank.get(n, float("inf")), replan_rank, k_rank, bool(waits[n]), -len(reach(n, set())), s_rank, n)
+        return (tier, rank.get(n, float("inf")), replan_rank, k_rank, bool(waits[n]), -len(reachable(dependents, n)), s_rank, item_sort_key(n))
 
     for n, i in open_items.items():
         i["waits"] = ", ".join(f"[{b}]({open_items[b]['path']})" for b in waits[n]) or "—"
@@ -570,7 +620,7 @@ def find_cycle(waits: dict[str, list[str]]) -> list[str] | None:
         state[n] = 2
         return None
 
-    for n in sorted(waits):
+    for n in sorted(waits, key=item_sort_key):
         if n not in state:
             found = visit(n)
             if found:
@@ -578,8 +628,7 @@ def find_cycle(waits: dict[str, list[str]]) -> list[str] | None:
     return None
 
 
-def build_block(work: Path, stages: tuple[str, ...],
-                kind_bands: tuple[frozenset[str], ...] = DEFAULT_KIND_BANDS) -> str:
+def table_order(work: Path, stages: tuple[str, ...], kind_bands: tuple[frozenset[str], ...]) -> list[dict]:
     items = []
     errors = []
     for folder, name in open_item_locations(work):
@@ -591,13 +640,19 @@ def build_block(work: Path, stages: tuple[str, ...],
         open_names = {n.removesuffix(".md") for f, n in open_item_locations(work)}
         errors += read_owner_order(work, open_names, closed_names(work))[1]
         raise WorkIndexError("\n".join(errors))
-    items = order_items(work, items, stages, kind_bands)
+    return order_items(work, items, stages, kind_bands)
+
+
+def build_block(work: Path, stages: tuple[str, ...],
+                kind_bands: tuple[frozenset[str], ...] = DEFAULT_KIND_BANDS) -> str:
+    items = table_order(work, stages, kind_bands)
     done = sum(len(entries(work, f)) for f in archive_folders(work, "3-done"))
     dropped = sum(len(entries(work, f)) for f in archive_folders(work, "4-dropped"))
     ideas_path = work / "0-ideas.md"
     if not ideas_path.is_file():
         raise WorkIndexError("0-ideas.md: missing")
-    count, reviewed, _ = read_ideas(work)
+    ideas, reviewed, _ = read_ideas(work)
+    count = len(ideas)
     review_fact = f"last reviewed {reviewed.isoformat()}" if reviewed else "no review recorded"
     return "\n".join([
         START,
@@ -676,13 +731,13 @@ def owner_order_plan(work: Path, text: str, stages: tuple[str, ...],
     placed = [m for m in listed if m not in wrong_tier]
     to_place = missing | wrong_tier
 
-    # Place items in topological order (blockers first), breaking ties by (tier, placement_key, name).
+    # Place items in topological order (blockers first), breaking ties by tier, placement key, then item number and name.
     ordered_to_place: list[str] = []
     remaining = set(to_place)
     while remaining:
         avail = [n for n in remaining if all(b not in remaining for b in waits[n])]
         pool = avail or list(remaining)
-        nxt = min(pool, key=lambda n: (tiers[n], placement_key(items[n], tiers[n], stages, kind_bands), n))
+        nxt = min(pool, key=lambda n: (tiers[n], placement_key(items[n], tiers[n], stages, kind_bands), item_sort_key(n)))
         ordered_to_place.append(nxt)
         remaining.remove(nxt)
 
@@ -799,7 +854,7 @@ def section(text: str, heading: str) -> str | None:
     return re.split(r"^## ", parts[1], maxsplit=1, flags=re.M)[0] if len(parts) > 1 else None
 
 
-def parse_steps(text: str) -> list[dict]:
+def parse_steps(text: str, closeout: bool = False) -> list[dict]:
     """Each `- [ ]` line under `## Steps` with its indented continuation lines; `Notes:` (inline or on its own line) split off."""
     bodies: list[tuple[bool, list[str]]] = []
     current: list[str] | None = None
@@ -818,23 +873,32 @@ def parse_steps(text: str) -> list[dict]:
         found = re.search(r"(?:^|\s)Notes:[ \t]*", body)
         if found:
             body, notes = body[:found.start()].rstrip(), body[found.end():].strip() or None
-        steps.append({"text": body, "checked": checked, "notes": notes, **step_records(notes)})
+        steps.append({"text": body, "checked": checked, "notes": notes, **step_records(notes, closeout)})
     return steps
 
 
-def step_records(notes: str | None) -> dict[str, list[dict]]:
-    """`Review:` and `Gate:` lines in a step's Notes, each starting a line; fields `None` when the line is malformed."""
+def step_records(notes: str | None, closeout: bool) -> dict[str, list[dict]]:
+    """Evidence lines in a step's Notes, with legacy Review and Gate record shapes preserved."""
     records = {}
+    bullet = r"(?:- )?" if closeout else ""
     for key, (label, pattern, fields, _) in STEP_RECORDS.items():
+        if key == "base" and not closeout:
+            continue
         records[key] = []
-        for text in re.findall(rf"^{label}:[ \t]*(.*)$", notes or "", re.M):
+        for text in re.findall(rf"^{bullet}{label}:[ \t]*(.*)$", notes or "", re.M):
             match = pattern.match(text.strip())
-            records[key].append({**dict(zip(fields, match.groups() if match else [None] * len(fields))),
-                                 "text": text.strip()})
+            record = dict(zip(fields, match.groups() if match else [None] * len(fields)))
+            optional = ("base", "commit") if key == "review" else ("tree",) if key == "gate" else ()
+            for field in optional:
+                if record[field] is None:
+                    del record[field]
+            records[key].append({**record, "text": text.strip()})
+    if not records.get("base"):
+        records.pop("base", None)
     return records
 
 
-def step_record_warnings(work: Path) -> list[Finding]:
+def step_record_warnings(work: Path, closeout: bool) -> list[Finding]:
     """`--check` warnings: a malformed `Review:` or `Gate:` line in any item's step Notes."""
     warnings = []
     for folder in list(OPEN_FOLDERS) + archive_folders(work, "3-done") + archive_folders(work, "4-dropped"):
@@ -842,13 +906,15 @@ def step_record_warnings(work: Path) -> list[Finding]:
             rel = f"{folder}/{name}/plan.md" if (work / folder / name).is_dir() else f"{folder}/{name}"
             if not (work / rel).is_file():
                 continue
-            for number, step in enumerate(parse_steps(read_text(work / rel)), 1):
+            for number, step in enumerate(parse_steps(read_text(work / rel), closeout), 1):
                 for key, (label, _, fields, form) in STEP_RECORDS.items():
-                    for record in step[key]:
+                    if not closeout:
+                        form = form.replace(" at <base>..<commit>", "").replace(" [(tree <tree>)]", "")
+                    for record in step.get(key, []):
                         if record[fields[0]] is None:
                             warnings.append(Finding((f"steps have a malformed {label}: line in their Notes", f"write `{form}`"),
-                                                    f"{item_name(rel)} step {number}",
-                                                    f"{rel} step {number} has a malformed {label}: line; write `{form}`"))
+                                                    f"{item_name(rel)} step {number}", rel,
+                                                    f"step {number} has a malformed {label}: line; write `{form}`"))
     return warnings
 
 
@@ -900,6 +966,109 @@ def item_history(path: Path) -> list[dict]:
     return history
 
 
+def git_output(cwd: Path, *args: str) -> str:
+    try:
+        result = subprocess.run(["git", *args], cwd=cwd, capture_output=True,
+                                encoding="utf-8", errors="surrogateescape")
+    except OSError:
+        return ""
+    return result.stdout if result.returncode == 0 else ""
+
+
+def replace_invalid_git_utf8(text: str) -> str:
+    return text.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+
+
+def history_diffs(output: str):
+    """Pair Git's NUL-delimited raw paths with its patches, emitted in the same order."""
+    for chunk in output.split("\0\x01")[1:]:
+        commit, date, author, payload = chunk.split("\0", 3)
+        raw, _, patch = payload.lstrip("\0\n").partition("\0\0")
+        if not raw:
+            continue
+        patches = iter(re.split(r"^diff --git ", patch, flags=re.M)[1:])
+        fields = iter(raw.split("\0"))
+        files = []
+        for meta, path in zip(fields, fields):
+            status = meta.split()[-1][0]
+            new_path = next(fields) if status == "R" else path
+            file_patch = next(patches, "")
+            if status == "T":  # Git shows a type change as separate deletion and addition patches.
+                file_patch += "\n" + next(patches, "")
+            files.append((status, path, new_path, file_patch))
+        author_name = replace_invalid_git_utf8(author) or None
+        yield {"date": date, "commit": commit, "author": author_name}, files
+
+
+def tick_events(lines: list[str], stamp: dict) -> list[dict]:
+    unticked = {step_key(line[1:]) for line in lines if line.startswith("-- [ ]")}
+    return [{"event": "ticked", "step": replace_invalid_git_utf8(key), **stamp} for line in lines
+            if line.startswith(("+- [x]", "+- [X]")) and (key := step_key(line[1:])) is not None and key in unticked]
+
+
+def work_history(work: Path, items: list[dict]) -> None:
+    """Follow each current plan backwards through one log restricted to the work directory."""
+    output = git_output(work, "log", "--relative", "--topo-order", "-M", "--raw", "-z", "-p", "--unified=0",
+                        "--no-color", "--no-ext-diff", "--no-textconv", "--submodule=short",
+                        "--format=%x00%x01%H%x00%cI%x00%an%x00", "--", ".")
+    events_by_path = {item["path"]: [] for item in items}
+    oldest = {}
+    tracked = {item["path"]: item for item in items}
+    holds = {item["path"]: item["header"]["held_by"] for item in items if item["held_by"] is not None}
+    for stamp, files in history_diffs(output):
+        commit_date = datetime.fromisoformat(stamp["date"])
+        for _, old, new, _ in files:
+            for path in {old, new}:
+                plan = tracked.get(path)
+                parent = posixpath.dirname(path)
+                while plan is None and parent:
+                    plan = tracked.get(f"{parent}/plan.md")
+                    parent = posixpath.dirname(parent)
+                if plan is not None and (plan["changed"] is None
+                                         or commit_date > datetime.fromisoformat(plan["changed"])):
+                    plan["changed"] = stamp["date"]
+        older_paths = {}
+        for status, old, new, patch in files:
+            item = tracked.get(new)
+            if item is None or status == "D":
+                continue
+            lines = patch.split("\n")
+            item_path = item["path"]
+            if item_path in holds:
+                value = holds[item_path]
+                added = sum(line[1:].partition(":")[2].strip() == value for line in lines if line.startswith("+Held by:"))
+                removed = sum(line[1:].partition(":")[2].strip() == value for line in lines if line.startswith("-Held by:"))
+                if added != removed:
+                    del holds[item_path]
+                    if added > removed:
+                        item["held_by"] = held_by_data(value, stamp["date"], stamp["author"])
+            old_folder = folder_label(old.split("/")[0])
+            new_folder = folder_label(new.split("/")[0])
+            events = []
+            if status == "A" or (status == "R" and not LIFECYCLE.match(old)):
+                events.append({"event": "created", "folder": new_folder, **stamp})
+            elif old_folder != new_folder:
+                events.append({"event": "moved", "from": old_folder, "to": new_folder, **stamp})
+            oldest[item_path] = (old_folder, stamp)
+            events_by_path[item_path].append(events + tick_events(lines, stamp))
+            if status in ("R", "A"):
+                del tracked[new]
+            if status == "R" and LIFECYCLE.match(old):
+                older_paths[old] = item
+        tracked.update(older_paths)
+    for item in items:
+        path = item["path"]
+        history = [event for events in reversed(events_by_path[path]) for event in events]
+        if path in oldest and (not history or history[0]["event"] != "created"):
+            folder, stamp = oldest[path]
+            history.insert(0, {"event": "created", "folder": folder, **stamp})
+        item["history"] = history
+        if history:
+            item["created"] = history[0]["date"]
+        item["started"] = next((e["date"] for e in history if e.get("to") == "active"), None)
+        item["finished"] = next((e["date"] for e in reversed(history) if e.get("to") in ("done", "dropped")), None)
+
+
 def closed_item_month(path: Path, folder: str) -> str | None:
     """Use the close event, not later edits or reshuffling within the archive."""
     label = folder_label(folder)
@@ -916,22 +1085,14 @@ def closed_item_month(path: Path, folder: str) -> str | None:
     return month if result.returncode == 0 and MONTH_FOLDER_RE.fullmatch(month) else None
 
 
-def held_by_data(path: Path, text: str | None) -> dict | None:
-    """The parsed `Held by:` line plus its age: seconds since the last commit that added the line (None when uncommitted)."""
+def held_by_data(text: str | None, committed: str | None = None, author: str | None = None) -> dict | None:
+    """The parsed `Held by:` line and the age of its addition in Git, when known."""
     if text is None:
         return None
     match = HELD_BY.match(text)
-    committed = age = None
-    try:
-        result = subprocess.run(["git", "log", "-1", "--format=%cI", "-S", f"Held by: {text}", "--", path.name],
-                                cwd=path.parent, capture_output=True, text=True, encoding="utf-8", errors="replace")
-        committed = result.stdout.strip() or None if result.returncode == 0 else None
-    except OSError:
-        pass
-    if committed:
-        age = int((datetime.now(timezone.utc) - datetime.fromisoformat(committed)).total_seconds())
+    age = int((datetime.now(timezone.utc) - datetime.fromisoformat(committed)).total_seconds()) if committed else None
     tool, session, since = match.groups() if match else (None, None, None)
-    return {"tool": tool, "session": session, "since": since, "committed": committed, "age_seconds": age}
+    return {"tool": tool, "session": session, "since": since, "committed": committed, "author": author, "age_seconds": age}
 
 
 def replanning_data(text: str | None) -> dict | None:
@@ -948,7 +1109,7 @@ def rounds_data(text: str | None) -> dict | None:
     if text is None:
         return None
     match = ROUNDS.match(text)
-    reviews, replans = (int(n) for n in match.groups()) if match else (None, None)
+    reviews, replans = (int(match[1]), int(match[2] or 0)) if match else (None, None)
     return {"blocking_reviews": reviews, "replans": replans, "text": text}
 
 
@@ -974,8 +1135,8 @@ def spent_warnings(work: Path) -> list[Finding]:
             if data and data["active"] is None and not data["text"].startswith("not measured"):
                 warnings.append(Finding(("items have a malformed Spent: line",
                                          f"write `{SPENT_FORM}` (python3 .bc-agent/scripts/work_spent.py <item> prints it)"),
-                                        item_name(rel),
-                                        f"{rel} has a malformed Spent: line; write `{SPENT_FORM}` "
+                                        item_name(rel), rel,
+                                        f"has a malformed Spent: line; write `{SPENT_FORM}` "
                                         f"(python3 .bc-agent/scripts/work_spent.py <item> prints it)"))
     return warnings
 
@@ -992,31 +1153,82 @@ def held_by_warnings(work: Path) -> list[Finding]:
             if not match:
                 continue
             if folder[0] in "34":
-                warnings.append(Finding(("items have a Held by: line but are closed", "remove the lines"), item_name(rel),
-                                        f"{rel} has a Held by: line but is closed; remove it"))
+                warnings.append(Finding(("items have a Held by: line but are closed", "remove the lines"), item_name(rel), rel,
+                                        "has a Held by: line but is closed; remove it"))
             elif not HELD_BY.match(match.group(1).strip()):
                 form = "write `Held by: <tool> <session> since <YYYY-MM-DD HH:MM> <UTC or +HH:MM>`"
-                warnings.append(Finding(("items have a malformed Held by: line", form), item_name(rel),
-                                        f"{rel} has a malformed Held by: line; {form}"))
+                warnings.append(Finding(("items have a malformed Held by: line", form), item_name(rel), rel,
+                                        f"has a malformed Held by: line; {form}"))
     return warnings
 
 
-def agent_attribution_errors(work: Path) -> list[str]:
-    errors = []
-    for folder in OPEN_FOLDERS:
+def closed_item_question_warnings(work: Path, command: list[str], project: str) -> list[str]:
+    """Report open questions naming a done or dropped item, without changing any question."""
+    try:
+        result = subprocess.run(command, check=True, capture_output=True, text=True)
+        questions = json.loads(result.stdout)
+        if not isinstance(questions, list) or not all(isinstance(row, dict) for row in questions):
+            raise ValueError("expected a list of questions")
+    except FileNotFoundError:
+        return []
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        return ["could not read open questions from question_command"]
+
+    references = {name: re.compile(rf"\b(?:{re.escape(name)}\b|{name.split("-", 1)[0]}[: ])")
+                  for name in closed_names(work)}
+    warnings = []
+    for question in questions:
+        if question.get("project") != project or question.get("status") != "open":
+            continue
+        title, path = question.get("title"), question.get("path")
+        if not isinstance(title, str) or not isinstance(path, str):
+            return ["could not read open questions from question_command"]
+        filename = Path(path).name
+        for name, reference in references.items():
+            if reference.search(title) or reference.search(filename):
+                warnings.append(f"open question {title!r} ({path}) names closed item {name}")
+    return warnings
+
+
+def item_header_findings(work: Path) -> tuple[list[Finding], list[tuple[str, str]]]:
+    warnings, errors = [], []
+    month = date.today().strftime("%Y-%m")
+    for folder in (*OPEN_FOLDERS, f"3-done/{month}", f"4-dropped/{month}"):
         for name in entries(work, folder):
             rel = f"{folder}/{name}/plan.md" if (work / folder / name).is_dir() else f"{folder}/{name}"
             if not (work / rel).is_file():
                 continue
-            for match in re.finditer(r"^(Built by|Reviewed by):[ \t]*(.*)$", read_text(work / rel), re.M):
+            text = read_text(work / rel)
+            for match in re.finditer(r"^(Built by|Reviewed by|Rounds):[ \t]*(.*)$", text, re.M):
                 label, value = match.groups()
-                if not AGENT_ATTRIBUTION.fullmatch(value.strip()):
-                    errors.append(f"{rel}: malformed {label}: line; write `{label}: [<harness> · ]<model>[:<effort>]` "
-                                  "with one model and no annotations")
-    return errors
+                value = value.strip()
+                if label == "Rounds":
+                    if not ROUNDS.fullmatch(value):
+                        form = "write `Rounds: <n> blocking reviews, <m> replans`"
+                        warnings.append(Finding(("items have a malformed Rounds: line", form), item_name(rel), rel,
+                                                f"has a malformed Rounds: line; {form}"))
+                elif not AGENT_ATTRIBUTION.fullmatch(value):
+                    errors.append((rel, f"malformed {label}: line; write `{label}: [<harness> · ]<model>[:<effort>]` "
+                                        "with one model and no annotations"))
+    return warnings, errors
 
 
-def item_data(work: Path, folder: str, name: str) -> dict:
+def local_state(folder: str, text: str) -> str:
+    label = folder_label(folder)
+    if label in ("done", "dropped"):
+        return label
+    if re.search(r"^Waiting on owner:", text, re.M):
+        return "waiting-on-owner"
+    if re.search(r"^Replanning:", text, re.M):
+        return "replanning"
+    if label == "active":
+        return "held" if re.search(r"^Held by:", text, re.M) else "active"
+    if label == "ready" or (label == "planned" and LEGACY_READY.search(text)):
+        return "ready"
+    return "draft"
+
+
+def item_data(work: Path, folder: str, name: str, closeout: bool) -> dict:
     rel = f"{folder}/{name}/plan.md" if (work / folder / name).is_dir() else f"{folder}/{name}"
     if not (work / rel).is_file():
         raise WorkIndexError(f"{rel}: missing")
@@ -1028,29 +1240,42 @@ def item_data(work: Path, folder: str, name: str) -> dict:
             continue
         match = re.search(rf"^{label}:[ \t]*(.*)$", text, re.M)
         header[key] = match.group(1).strip() if match and match.group(1).strip() else None
+    header_block, _ = split_item_header(text)
+    custom = {}
+    if title:
+        for label, value in re.findall(r"^([^\s:#>*-][^:\n]*):([^\n]*)$", header_block[title.end():], re.M):
+            custom.setdefault(label, value.strip())
+    header["issue"] = custom.get("Issue") or None
+    known_labels = set(HEADER_LINES.values()) | {"Issue", "Dependencies"}
+    header["extra"] = {label: value for label, value in custom.items() if label not in known_labels}
     outcome = section(text, "Outcome")
     item = name.removesuffix(".md")
+    number, _, slug = item.partition("-")
+    steps = parse_steps(text, closeout)
     return {
-        "number": item[:3], "slug": item[4:], "name": item, "folder": folder_label(folder), "path": rel,
-        "title": title.group(1).strip() if title else None, "header": header, "steps": parse_steps(text),
+        "number": number, "slug": slug, "name": item, "folder": folder_label(folder), "path": rel,
+        "title": title.group(1).strip() if title else None, "header": header, "steps": steps,
+        "state": local_state(folder, text), "progress": {"done": sum(step["checked"] for step in steps), "total": len(steps)},
+        "waits_on": [], "blockers": [], "unblocks": [], "order": None, "rank": None,
+        "created": None, "started": None, "finished": None, "changed": None,
         "outcome": outcome.strip() or None if outcome is not None else None,
-        "history": item_history(work / rel), "held_by": held_by_data(work / rel, header["held_by"]),
+        "history": [], "held_by": held_by_data(header["held_by"]),
         "replanning": replanning_data(header["replanning"]), "rounds": rounds_data(header["rounds"]),
         "spent": spent_data(outcome),
     }
 
 
-def read_ideas(work: Path) -> tuple[int, date | None, int]:
+def read_ideas(work: Path) -> tuple[list[str], date | None, int]:
     path = work / "0-ideas.md"
     text = read_text(path) if path.is_file() else ""
-    count = len(re.findall(r"^- ", text, re.M))
+    ideas = [line.strip() for line in re.findall(r"^- (.*)$", text, re.M)]
     match = re.search(r"^Last reviewed: (\d{4}-\d{2}-\d{2}) \(([0-9]+) ideas?\)[ \t]*$", text, re.M)
     if match:
         try:
-            return count, date.fromisoformat(match[1]), int(match[2])
+            return ideas, date.fromisoformat(match[1]), int(match[2])
         except ValueError:
             pass
-    return count, None, 0
+    return ideas, None, 0
 
 
 def ideas_review_due(count: int, reviewed: date | None, reviewed_count: int, today: date) -> bool:
@@ -1066,7 +1291,8 @@ def print_ideas_reminder(work: Path) -> None:
     today = date.today()
     try:
         record = work.resolve().parent / IDEAS_REMINDER_RECORD
-        count, reviewed, reviewed_count = read_ideas(work)
+        ideas, reviewed, reviewed_count = read_ideas(work)
+        count = len(ideas)
         if not ideas_review_due(count, reviewed, reviewed_count, today):
             return
         try:
@@ -1083,13 +1309,61 @@ def print_ideas_reminder(work: Path) -> None:
     print(f"{subject} {status}; run /bc-work-sync")
 
 
-def work_data(work: Path, stages: tuple[str, ...]) -> dict:
+def open_work_data(work: Path, items: list[dict], stages: tuple[str, ...]) -> None:
+    open_items = [item for item in items if item["folder"] not in ("done", "dropped")]
+    open_names = {item["name"] for item in open_items}
+    closed = closed_names(work)
+    done_names = {name for name, folder in closed.items() if folder == "3-done"} - open_names
+    try:
+        order, _ = read_owner_order(work, open_names, closed)
+    except (OSError, UnicodeDecodeError):
+        order = {}
+    ranks = {}
+    if (work / "0-ideas.md").is_file():
+        try:
+            rows = table_order(work, stages, read_kind_order(work.resolve().parent))
+            ranks = {item["name"]: rank for rank, item in enumerate(rows, 1)}
+        except (WorkIndexError, OSError, UnicodeDecodeError, RecursionError):
+            pass  # The JSON graph remains readable when the Markdown table cannot be ordered.
+    outgoing = {}
+    for item in open_items:
+        raw = item["header"]["blocked_by"]
+        names = list(dict.fromkeys(blocker_names(raw)))
+        outgoing[item["name"]] = names
+        unresolved = raw != "nothing" and (not names or any(name not in done_names for name in names))
+        if item["state"] in ("ready", "draft") and unresolved:
+            item["state"] = "waits-on"
+    waits, dependents = dependency_maps(outgoing)
+    for item in open_items:
+        name = item["name"]
+        item["waits_on"] = waits[name]
+        item["blockers"] = sorted(reachable(waits, name), key=item_sort_key)
+        item["unblocks"] = [dependent for dependent in dependents[name] if dependent != name]
+        item["order"] = order[name] + 1 if name in order else None
+        item["rank"] = ranks.get(name)
+
+
+def work_data(work: Path, stages: tuple[str, ...], closeout: bool, *, no_history: bool = False) -> dict:
     folders = list(OPEN_FOLDERS) + archive_folders(work, "3-done") + archive_folders(work, "4-dropped")
-    items = [item_data(work, f, n) for f in sorted(folders, key=lambda f: (f.split("/")[0], f)) for n in entries(work, f)]
-    count, reviewed, reviewed_count = read_ideas(work)
-    ideas = {"count": count, "last_reviewed": reviewed.isoformat() if reviewed else None,
-             "review_due": ideas_review_due(count, reviewed, reviewed_count, date.today())}
-    return {"format_version": JSON_FORMAT_VERSION if uses_new_layout(work) else 1, "stages": list(stages), "items": items, "ideas": ideas}
+    items = [item_data(work, f, n, closeout) for f in sorted(folders, key=lambda f: (f.split("/")[0], f)) for n in entries(work, f)]
+    open_work_data(work, items, stages)
+    head = branch = None
+    if not no_history:
+        work_history(work, items)
+        head = git_output(work, "rev-parse", "--verify", "HEAD").strip() or None
+        branch = git_output(work, "symbolic-ref", "--quiet", "--short", "HEAD").strip() or None
+    ideas, reviewed, reviewed_count = read_ideas(work)
+    warnings, errors = item_header_findings(work)
+    warnings += held_by_warnings(work) + step_record_warnings(work, closeout) + spent_warnings(work)
+    return {
+        "warnings": ([{"path": w.path, "message": w.message, "severity": "warning"} for w in warnings]
+                     + [{"path": path, "message": message, "severity": "error"} for path, message in errors]),
+        "format_version": JSON_FORMAT_VERSION if uses_new_layout(work) else 1,
+        "stages": list(stages), "items": items,
+        "ideas": {"count": len(ideas), "items": ideas, "last_reviewed": reviewed.isoformat() if reviewed else None,
+                  "review_due": ideas_review_due(len(ideas), reviewed, reviewed_count, date.today())},
+        "generated_at": datetime.now(timezone.utc).isoformat(), "project": work.resolve().parent.name, "head": head, "branch": branch,
+    }
 
 
 def unplanned_items(work: Path) -> list[Finding]:
@@ -1100,8 +1374,8 @@ def unplanned_items(work: Path) -> list[Finding]:
             rel = f"{folder}/{name}/plan.md" if (work / folder / name).is_dir() else f"{folder}/{name}"
             if (work / rel).is_file() and not re.search(r"^Planned:", read_text(work / rel), re.M):
                 missing.append(Finding(("items have no Planned: line", "run bc-plan-to-pipeline on each before it moves to 2-active/"),
-                                       item_name(rel),
-                                       f"{rel} has no Planned: line; run bc-plan-to-pipeline on it before it moves to 2-active/"))
+                                       item_name(rel), rel,
+                                       "has no Planned: line; run bc-plan-to-pipeline on it before it moves to 2-active/"))
     return missing
 
 
@@ -1121,19 +1395,344 @@ def missing_dependencies(work: Path) -> tuple[list[str], list[Finding]]:
             planned = re.search(r"^Planned:.*?(\d{4}-\d{2}-\d{2})", text, re.M)
             fix = ("write `Dependencies: none new`, `Dependencies: may add <name> (<why>) (owner's answer, <date>)`, "
                    "or the owner's refusal")
-            message = f"{rel} is ready for an agent but has no Dependencies: line; {fix}"
+            message = f"is ready for an agent but has no Dependencies: line; {fix}"
             if planned and planned.group(1) >= DEPENDENCIES_REQUIRED_FROM:
-                errors.append(message)
+                errors.append(f"{rel} {message}")
             else:
                 warnings.append(Finding(("items are ready for an agent but have no Dependencies: line", fix),
-                                        item_name(rel), message))
+                                        item_name(rel), rel, message))
     return errors, warnings
+
+
+class CloseoutPolicy(NamedTuple):
+    full_gate: str
+    boundary_commit: str | None
+    tested_markdown: frozenset[str]
+    tested_markdown_folders: frozenset[str]
+    ignored_paths: frozenset[str]
+    release_paths: frozenset[str]
+    release_subject: re.Pattern | None
+
+
+def read_work_index_config(project: Path) -> tuple[CloseoutPolicy | None, tuple[list[str], str] | None, bytes]:
+    path = project / WORK_INDEX_CONFIG
+    if not path.exists():
+        return None, None, b""
+    try:
+        import tomllib
+    except ImportError as error:
+        raise WorkIndexError(f"{WORK_INDEX_CONFIG}: reading this opt-in file requires Python 3.11 or later") from error
+    contents = path.read_bytes()
+    try:
+        config = tomllib.loads(contents.decode("utf-8"))
+        question_project = config.get("question_project")
+        if question_project is not None and (not isinstance(question_project, str) or not question_project.strip()):
+            raise ValueError("question_project must be a non-empty string")
+        question_command = config.get("question_command")
+        questions = None
+        if question_command is not None:
+            if not isinstance(question_command, list) or not question_command or not all(
+                isinstance(arg, str) and arg for arg in question_command
+            ):
+                raise ValueError("question_command must be a non-empty list of non-empty strings")
+            if question_project is None:
+                raise ValueError("question_command requires question_project")
+            questions = question_command, question_project
+        settings = config.get("closeout")
+        if settings is None:
+            return None, questions, contents
+        if not isinstance(settings, dict):
+            raise ValueError("closeout must be a table")
+
+        def paths(key: str) -> frozenset[str]:
+            values = settings.get(key, [])
+            if not isinstance(values, list) or not all(isinstance(value, str) and value for value in values):
+                raise ValueError(f"closeout.{key} must be a list of paths")
+            return frozenset(values)
+
+        full_gate = settings.get("full_gate")
+        if not isinstance(full_gate, str) or not full_gate.strip():
+            raise ValueError("closeout.full_gate must be a non-empty string")
+        boundary = settings.get("boundary_commit")
+        if boundary is not None and (not isinstance(boundary, str) or not BASE.fullmatch(boundary)):
+            raise ValueError("closeout.boundary_commit must be a Git commit SHA")
+        release_paths = paths("release_paths")
+        release_subject = settings.get("release_subject")
+        if release_subject is not None and (not isinstance(release_subject, str) or not release_subject):
+            raise ValueError("closeout.release_subject must be a non-empty regular expression")
+        if bool(release_paths) != bool(release_subject):
+            raise ValueError("closeout.release_paths and closeout.release_subject must be set together")
+        tested_folders = frozenset(folder.rstrip("/") for folder in paths("tested_markdown_folders"))
+        policy = CloseoutPolicy(full_gate, boundary, paths("tested_markdown"), tested_folders,
+                                paths("ignored_paths"), release_paths,
+                                re.compile(release_subject) if release_subject else None)
+        return policy, questions, contents
+    except (ValueError, re.error) as error:
+        raise WorkIndexError(f"{WORK_INDEX_CONFIG}: {error}") from error
+
+
+class Git:
+    """git commands run in the repository that holds the work folder."""
+
+    def __init__(self, work: Path):
+        self.work = work
+
+    # Git hooks set these (GIT_DIR, GIT_INDEX_FILE, ...); without them git finds the repository from
+    # the work folder, so the pre-commit hook's staged copy outside the repository has no history.
+    LOCAL_ENV = ("GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+                 "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE",
+                 "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_PREFIX", "GIT_SHALLOW_FILE",
+                 "GIT_COMMON_DIR")
+
+    def run(self, *args: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
+        env = {key: value for key, value in os.environ.items() if key not in self.LOCAL_ENV}
+        return subprocess.run(["git", "-c", "core.quotepath=off", *args], cwd=cwd or self.work, env=env,
+                              capture_output=True, text=True, encoding="utf-8", errors="replace")
+
+    def out(self, *args: str) -> str | None:
+        try:
+            result = self.run(*args)
+        except OSError:
+            return None
+        return result.stdout if result.returncode == 0 else None
+
+    def commit(self, revision: str) -> str | None:
+        """The full SHA of the one commit `revision` names, or None (missing or ambiguous)."""
+        found = self.out("rev-parse", "--verify", "-q", f"{revision}^{{commit}}")
+        return found.strip() if found else None
+
+    def reaches(self, ancestor: str, commit: str) -> bool:
+        return self.run("merge-base", "--is-ancestor", ancestor, commit).returncode == 0
+
+    def changed(self, *revisions: str) -> set[str]:
+        return set(filter(None, (self.out("diff", "--no-renames", "--name-only", "-z", *revisions, "--") or "").split("\0")))
+
+
+def closeout_boundary(git: Git, configured: str | None) -> tuple[str, str] | None:
+    """Find the rollout in full history, not in an archive, hook snapshot or shallow clone."""
+    top, prefix = git.out("rev-parse", "--show-toplevel"), git.out("rev-parse", "--show-prefix")
+    if top is None or prefix is None or (git.out("rev-parse", "--is-shallow-repository") or "").strip() == "true":
+        return None
+    if configured:
+        boundary = git.commit(configured)
+        if boundary is None or not git.reaches(boundary, "HEAD"):
+            return None
+        return boundary, prefix.strip()
+    config = git.work.resolve().parent / WORK_INDEX_CONFIG
+    repo = Path(top.strip()).resolve()
+    if not config.is_relative_to(repo):
+        return None
+    # Find when the config reached the mainline, including when a merge introduced it.
+    found = git.out("log", "--first-parent", "--diff-merges=first-parent", "--diff-filter=A", "--format=%H %P", "--no-patch",
+                    "HEAD", "--", f":(top,literal){config.relative_to(repo).as_posix()}")
+    if not found:
+        return None
+    boundary, *parents = found.splitlines()[-1].split()
+    if not parents and boundary == git.commit("HEAD"):
+        return None  # A single-commit snapshot has no earlier closeout history.
+    return boundary, prefix.strip()
+
+
+def closeouts(git: Git, boundary: str, prefix: str, work: Path) -> list[tuple[str, str | None]]:
+    """(item path from the repository root, closeout commit or None when pending) for each item now in
+    3-done/ whose latest move there came after the boundary or is not committed yet."""
+    item_file = re.compile(rf"^{re.escape(prefix)}3-done/(?:\d{{4}}-\d{{2}}/)?({ITEM_PREFIX}[^/]+?)(?:\.md|/plan\.md)$")
+    now = {}
+    for folder in archive_folders(work, "3-done"):
+        for name in entries(work, folder):
+            rel = f"{folder}/{name}/plan.md" if (work / folder / name).is_dir() else f"{folder}/{name}"
+            if (work / rel).is_file():
+                now[item_name(rel)] = prefix + rel
+    committed = {m.group(1) for path in (git.out("ls-tree", "-r", "--name-only", "--full-tree", "HEAD", "--",
+                                                  f"{prefix}3-done") or "").split("\n") if (m := item_file.match(path))}
+    found: dict[str, tuple[str, str | None]] = {name: (path, None) for name, path in now.items() if name not in committed}
+    # Merge commits list their changes against the first parent, so a move made inside a merge counts.
+    log = git.out("log", "--format=%x01%H", "--diff-merges=first-parent", "-M", "--name-status", "--diff-filter=ADR", f"{boundary}..HEAD", "--",
+                  f":(top){prefix}3-done") or ""
+    for chunk in log.split("\x01")[1:]:
+        lines = chunk.split("\n")
+        added, removed = {}, set()
+        for line in lines[1:]:
+            fields = line.split("\t")
+            if len(fields) < 2:
+                continue
+            if fields[0][:1] in "DR" and (m := item_file.match(fields[1])):
+                removed.add(m.group(1))
+            if fields[0][:1] in "AR" and (m := item_file.match(fields[-1])):
+                added[m.group(1)] = fields[-1]
+        for name, path in added.items():
+            if name not in removed and name in now and name in committed:
+                found.setdefault(name, (path, lines[0].strip()))
+    return sorted(found.values(), key=lambda pair: item_sort_key(item_name(pair[0])))
+
+
+def latest_record(records: list[dict]) -> dict | None:
+    """The latest-dated record (the later line on a tie); undated (malformed) records only when none is dated."""
+    ranked = sorted(enumerate(records), key=lambda pair: (pair[1].get("date") or "", pair[0]))
+    return ranked[-1][1] if ranked else None
+
+
+def gate_changed_paths(git: Git, gate: str, final: str, policy: CloseoutPolicy) -> set[str]:
+    changed = git.changed(gate, final)
+    candidates = changed & policy.release_paths
+    if not candidates or policy.release_subject is None:
+        return changed
+    history = git.out("log", "--format=%H%x00%P%x00%s", f"{gate}..{final}")
+    if not history:
+        return changed
+    # Keep a version path stale if any non-release commit also changed it.
+    release_paths = set()
+    for line in history.split("\n"):
+        if not line:
+            continue
+        commit, parents, subject = line.split("\0", 2)
+        parents = parents.split()
+        if not parents:
+            return changed
+        touched = git.changed(parents[0], commit)
+        if len(parents) == 1 and policy.release_subject.fullmatch(subject) and touched <= policy.release_paths:
+            release_paths |= touched
+        else:
+            candidates -= touched
+            if not candidates:
+                return changed
+    return changed - (candidates & release_paths)
+
+
+def closeout_errors(git: Git, path: str, closeout: str | None, prefix: str, policy: CloseoutPolicy) -> list[str]:
+    """Why one item's closeout lacks evidence covering its final code; empty when it is covered."""
+    where = f"closeout {closeout[:12]}" if closeout else "pending closeout"
+    label = f"{path} ({where})"
+    if closeout:
+        text = git.out("show", f"{closeout}:{path}") or ""
+        final = closeout
+    else:
+        top = Path((git.out("rev-parse", "--show-toplevel") or ".").strip())
+        text = read_text(top / path)
+        final = "HEAD"
+
+    def code(paths: set[str]) -> list[str]:
+        return sorted(p for p in paths if p not in policy.ignored_paths and (
+            p in policy.tested_markdown or not (p.startswith(prefix) or p.endswith(".md"))
+            or p.endswith(".md") and p.rpartition("/")[0] in policy.tested_markdown_folders))
+
+    if not closeout:
+        status = git.out("status", "--porcelain", "-z", "--untracked-files=all", "--no-renames") or ""
+        dirty = code({entry[3:] for entry in status.split("\0") if len(entry) > 3})
+        if dirty:
+            return [f"{label} has uncommitted changes on code paths ({', '.join(dirty)}); commit them and record evidence for that commit"]
+    records: dict[str, list[dict]] = {"review": [], "gate": [], "base": []}
+    for step in parse_steps(text, closeout=True):
+        for key in records:
+            records[key] += step.get(key, [])
+    review, gate, base_record = (latest_record(records[key]) for key in ("review", "gate", "base"))
+    review_form, gate_form = STEP_RECORDS["review"][3], STEP_RECORDS["gate"][3]
+    malformed = [f"{label}: malformed {name}: line `{record['text']}`; write `{form}`"
+                 for key, (name, _, fields, form) in STEP_RECORDS.items() for record in records[key] if record[fields[0]] is None]
+    if malformed:
+        return malformed
+    if review and not review.get("base"):
+        return [f"{label}: `Review: {review['text']}` has no <base>..<commit> range; write `{review_form}`"]
+    base_text = review["base"] if review else base_record["commit"] if base_record else None
+    if base_text is None:
+        return [f"{label} has no Review: range or Base: record to find its changes; write `{review_form}`, "
+                f"or `Base: <commit>` for a docs-only item"]
+    base = git.commit(base_text)
+    source = f"Review: {review['text']}" if review else f"Base: {base_record['text']}"
+    if base is None:
+        return [f"{label}: base {base_text} in `{source}` does not resolve to one commit"]
+    if not git.reaches(base, final):
+        return [f"{label}: base {base_text} in `{source}` is not reachable from the closeout"]
+    changed = code(git.changed(base, final))
+    if not changed:
+        return []
+    errors = []
+    shown = ", ".join(changed[:5]) + (", …" if len(changed) > 5 else "")
+    if review is None:
+        errors.append(f"{label} changes code paths ({shown}) but has no Review: line; write `{review_form}`")
+    if gate is None:
+        errors.append(f"{label} changes code paths ({shown}) but has no Gate: line; write `{gate_form}`")
+    if review is not None:
+        line = f"`Review: {review['text']}`"
+        end = git.commit(review["commit"])
+        if review["result"] != "approved":
+            errors.append(f"{label}: latest Review: line is not an approval: {line}")
+        elif end is None:
+            errors.append(f"{label}: {review['commit']} does not resolve to one commit: {line}")
+        elif not git.reaches(end, final):
+            errors.append(f"{label}: {review['commit']} is not reachable from the closeout: {line}")
+        else:
+            conflicting = [r for r in records["review"] if r["result"] == "changes requested" and r.get("commit")
+                           and git.commit(r["commit"]) == end]
+            stale = sorted(set(code(git.changed(base, end))) & git.changed(end, final))
+            if conflicting:
+                errors.append(f"{label}: conflicting records name {review['commit']}: `Review: {conflicting[0]['text']}` against {line}")
+            elif stale:
+                errors.append(f"{label}: review is stale: {', '.join(stale)} changed after it: {line}")
+    if gate is not None:
+        line = f"`Gate: {gate['text']}`"
+        commit = git.commit(gate["commit"]) if gate["commit"] else None
+        if gate["result"] != "pass" or gate["command"] != policy.full_gate:
+            errors.append(f"{label}: latest Gate: line is not a passing full gate (`pass {policy.full_gate}`): {line}")
+        elif commit is None:
+            errors.append(f"{label}: {gate['commit']} does not resolve to one commit: {line}")
+        elif not git.reaches(commit, final):
+            errors.append(f"{label}: {gate['commit']} is not reachable from the closeout: {line}")
+        elif gate.get("tree") and not (git.out("rev-parse", f"{commit}^{{tree}}") or "").startswith(gate["tree"]):
+            errors.append(f"{label}: tree {gate['tree']} is not the tree of {gate['commit']}: {line}")
+        else:
+            conflicting = [r for r in records["gate"] if r["result"] == "fail" and r["commit"] and git.commit(r["commit"]) == commit]
+            stale = code(gate_changed_paths(git, commit, final, policy))
+            if conflicting:
+                errors.append(f"{label}: conflicting records name {gate['commit']}: `Gate: {conflicting[0]['text']}` against {line}")
+            elif stale:
+                errors.append(f"{label}: gate is stale: {', '.join(stale[:5])} changed after it: {line}")
+    return errors
+
+
+def closeout_evidence(work: Path, policy: CloseoutPolicy, config_bytes: bytes) -> tuple[list[str], list[Finding]]:
+    """(errors for items closed after the rollout boundary without review and gate evidence covering
+    their final code, a warning when the history needed is not here)."""
+    git = Git(work)
+    found = closeout_boundary(git, policy.boundary_commit)
+    if found is None:
+        return [], [Finding(("closeout evidence check skipped", "run --check in a full clone"), "", None,
+                            "closeout evidence check skipped: no git history with the rollout boundary here "
+                            "(configured boundary not found, single-commit snapshot, shallow clone or not a git repository); run --check in a full clone")]
+    boundary, prefix = found
+    # A cached verdict depends on the code and project policy as well as the closeout commit.
+    script = Path(__file__).read_bytes()
+    cache_version = hashlib.sha256(script + b"\0" + config_bytes).hexdigest()
+    cache_path = (git.out("rev-parse", "--git-path", CLOSEOUT_CACHE) or "").strip()
+    cache = work / cache_path if cache_path else None
+    try:
+        cached = {line for line in cache.read_text(encoding="utf-8").splitlines()
+                  if line.startswith(cache_version + " ")} if cache else set()
+    except (OSError, ValueError):
+        cached = set()
+    passed = set()
+    errors = []
+    for path, closeout in closeouts(git, boundary, prefix, work):
+        key = f"{cache_version} {closeout} {path}"
+        if closeout and key in cached:
+            passed.add(key)
+            continue
+        found_errors = closeout_errors(git, path, closeout, prefix, policy)
+        errors += found_errors
+        if closeout and not found_errors:
+            passed.add(key)
+    if cache and passed != cached:
+        try:
+            cache.write_text("".join(f"{line}\n" for line in sorted(passed)), encoding="utf-8")
+        except OSError:
+            pass
+    return errors, []
 
 
 def main(argv: list[str]) -> int:
     check = "--check" in argv
     place = "--place" in argv and not check
-    paths = [arg for arg in argv if arg not in ("--check", "--json", "--verbose", "--ideas-reminder", "--place")]
+    paths = [arg for arg in argv if arg not in ("--check", "--json", "--verbose", "--ideas-reminder", "--place", "--no-history")]
     work = Path(paths[0]) if paths else Path(__file__).resolve().parents[2] / "work"
     if "--ideas-reminder" in argv and not check and "--json" not in argv and not place:
         print_ideas_reminder(work)
@@ -1142,7 +1741,9 @@ def main(argv: list[str]) -> int:
     try:
         project = work.resolve().parent
         if "--json" in argv:
-            print(json.dumps(work_data(work, read_stages(project)), ensure_ascii=False, indent=2))
+            policy, _, _ = read_work_index_config(project)
+            print(json.dumps(work_data(work, read_stages(project), policy is not None,
+                                       no_history="--no-history" in argv), ensure_ascii=False, indent=2))
             return 0
         if place:
             place_owner_order(work, read_stages(project), read_kind_order(project))
@@ -1150,7 +1751,7 @@ def main(argv: list[str]) -> int:
         if check:
             if entries(work, "1-planned") or ((work / "1-planned").is_dir() and not uses_new_layout(work)):
                 print("work-index: legacy work/1-planned/ layout; migrate with scaffold.py --migrate-work-layout", file=sys.stderr)
-            closure_errors = closed_item_errors(work)
+            closure_errors = closed_item_errors(work) + duplicate_item_number_errors(work)
         kind_bands = read_kind_order(project)
         block = build_block(work, read_stages(project), kind_bands)
         readme_path = work / "README.md"
@@ -1159,13 +1760,24 @@ def main(argv: list[str]) -> int:
         if start < 0 or end < start:
             raise WorkIndexError(f"{readme_path}: missing {START} … {END} markers")
         updated = readme[:start] + block + readme[end + len(END):]
+        policy, questions, config_bytes = read_work_index_config(project)
+        if policy:
+            stages = read_stages(project)
+            for name in entries(work, "2-active"):
+                item = read_item(work, "2-active", name, stages)
+                if item["all_steps_ticked"]:
+                    print(f"work-index: warning: {item['path']} has all steps ticked; move it to done", file=sys.stderr)
         if check:
-            project = work.resolve().parent
             dependency_errors, dependency_warnings = missing_dependencies(work)
-            print_warnings(unplanned_items(work) + held_by_warnings(work) + step_record_warnings(work)
-                           + spent_warnings(work) + dependency_warnings, "--verbose" in argv)
+            evidence_errors, evidence_warnings = closeout_evidence(work, policy, config_bytes) if policy else ([], [])
+            header_warnings, header_errors = item_header_findings(work)
+            print_warnings(unplanned_items(work) + held_by_warnings(work) + step_record_warnings(work, policy is not None)
+                           + spent_warnings(work) + header_warnings + dependency_warnings + evidence_warnings, "--verbose" in argv)
+            if questions:
+                for warning in closed_item_question_warnings(work, *questions):
+                    print(f"work-index: warning: {warning}", file=sys.stderr)
             errors = owner_order_errors(work, read_stages(project), kind_bands) + dependency_errors
-            errors += agent_attribution_errors(work)
+            errors += [f"{path}: {message}" for path, message in header_errors] + evidence_errors
             if updated != readme:
                 errors.insert(0, f"work/README.md is out of date; run {COMMAND}")
             if errors:
