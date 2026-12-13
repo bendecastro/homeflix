@@ -20,7 +20,7 @@ page as the repo-local map so agents know what to invoke.
 - Source-tree docs: `codebase-docs` — README / existing `docs/` / JSDoc only; not this vault.
 - Execution disciplines: `tdd`, `diagnosing-bugs`, `bc-autoresearch-loop`.
 - Wiki maintenance: `/bc-wiki-maintain` — compute vault health (link/index/staleness drift,
-  unpromoted log backlog, qmd coverage) and promote durable log entries into pages. Additive
+  unpromoted log backlog) and promote durable log entries into pages. Additive
   only; contradictions are recorded in `open-questions/`, never resolved for you.
 
 ## Vault shape note
