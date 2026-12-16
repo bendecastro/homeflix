@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """Write the pipeline table in work/README.md from the open work items.
 
-Usage: python3 .bc-agent/scripts/work_index.py [--check [--verbose] | --place | --json [--no-history] | --ideas-reminder] [work-dir]
+Usage: python3 .bc-agent/scripts/work_index.py [--check [--verbose] [--no-history] | --place | --json [--no-history] | --ideas-reminder] [work-dir]
 
 --json prints the work data of every item (all lifecycle folders) as one JSON object
 and writes nothing; the bc-setup-project skill's work-data.md lists its fields.
---json --no-history reads only the working tree and makes no Git calls.
+--json --no-history reads only the working tree and makes no Git calls; --check --no-history
+does the same and reports the closeout evidence check (which needs history) as skipped.
 --place applies --check's missing and wrong-tier item placements to work/order.md
 without reordering other entries. It reports each placement and refuses to write
 if the order has an error it cannot fix. With no order file it reports a no-op.
 After placement, run without flags to regenerate work/README.md before --check.
 --ideas-reminder prints a due reminder at most once a week and never affects --check.
 
+Shelved items are open dependencies, listed separately and never ranked or placed.
 Every open item needs `Blocked by:` with full item names (`012-search-ranking`,
 comma-separated) or `nothing`. A `Stage:` line is optional; an unknown stage
 is an error. `Kind:`, `Needs owner:` and `Changes UI:` are optional free text.
@@ -23,16 +25,16 @@ For a loose archived item, `--check` suggests the closing month from Git when av
 Unknown names, dropped blockers, self-blocks and cycles among open items
 are errors. A blocker in `3-done/` is satisfied.
 
-The optional work/order.md is the owner's ranking of open items, top first, as
+The optional work/order.md is the owner's ranking of unshelved open items, top first, as
 a numbered list (`1. 012-search-ranking`, ASCII digits); other lines are ignored.
 Lines end at \r\n, \r or \n; whitespace in a line is space or tab only.
 Names in 3-done/ or 4-dropped/ (or their month folders) are skipped unless an
 open item has the same name; an unknown or repeated name is an error.
 Without the file there is no owner order; the four tiers below still apply.
-Unlisted blockers do not inherit a listed item’s rank; dashboard-written orders list every open item, so this
+Unlisted blockers do not inherit a listed item’s rank; dashboard-written orders list every unshelved open item, so this
 only affects hand-written partial lists.
 
-The table is a topological order of the open items: an item never precedes an
+The table is a topological order of the open items with shelved rows omitted: an item never precedes an
 open item it is transitively blocked by. Among the items available at each
 point it picks by four hard tiers: active items, then items that an active item is (transitively)
 blocked by, then ready items without an open draft-tier transitive blocker,
@@ -88,7 +90,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import NamedTuple
 
-OPEN_FOLDERS = ("1-planned", "1-drafts", "1-ready", "2-active")
+OPEN_FOLDERS = ("1-planned", "1-shelved", "1-drafts", "1-ready", "2-active")
 READY_LINE = re.compile(r"^Ready for agent:[^\n]*$", re.M | re.I)
 LEGACY_READY = re.compile(r"^Ready for agent:[ \t]*yes[ \t]*$", re.M | re.I)
 DEFAULT_STAGES = ("now", "next", "later", "unscheduled")
@@ -410,7 +412,7 @@ def outcome_filled(content: str) -> bool:
     return any(line.strip() and not re.fullmatch(r"<[^>]*>", line.strip()) for line in section.splitlines())
 
 
-def closed_item_errors(work: Path) -> list[str]:
+def closed_item_errors(work: Path, *, no_history: bool = False) -> list[str]:
     errors = []
     for status in ("3-done", "4-dropped"):
         stage = work / status
@@ -434,7 +436,7 @@ def closed_item_errors(work: Path) -> list[str]:
                     continue
                 path = body.relative_to(work).as_posix()
                 if item.parent == stage:
-                    month = closed_item_month(body, status) or "YYYY-MM"
+                    month = (None if no_history else closed_item_month(body, status)) or "YYYY-MM"
                     errors.append(f"{path}: finished item not filed in a month folder "
                                   f"(move it to {status}/{month}/)")
                 elif not MONTH_FOLDER_RE.fullmatch(item.parent.name):
@@ -469,7 +471,7 @@ def closed_names(work: Path) -> dict[str, str]:
     return names
 
 
-def read_owner_order(work: Path, open_items: dict | set, closed: dict[str, str]) -> tuple[dict[str, int], list[str]]:
+def read_owner_order(work: Path, open_items: dict, closed: dict[str, str]) -> tuple[dict[str, int], list[str]]:
     """Rank of each open item listed in work/order.md, plus errors for unknown or repeated names."""
     path = work / "order.md"
     if not path.is_file():
@@ -477,7 +479,7 @@ def read_owner_order(work: Path, open_items: dict | set, closed: dict[str, str])
     return parse_owner_order(read_text(path), open_items, closed)
 
 
-def parse_owner_order(text: str, open_items: dict | set, closed: dict[str, str]) -> tuple[dict[str, int], list[str]]:
+def parse_owner_order(text: str, open_items: dict, closed: dict[str, str]) -> tuple[dict[str, int], list[str]]:
     rank: dict[str, int] = {}
     seen: set[str] = set()
     errors = []
@@ -492,7 +494,9 @@ def parse_owner_order(text: str, open_items: dict | set, closed: dict[str, str])
             errors.append(f"order.md: names {name} more than once")
             continue
         seen.add(name)
-        if name in open_items:
+        if name in open_items and open_items[name]["folder"] == "shelved":
+            errors.append(f"order.md: lists shelved item {name}; reconcile its location before editing the order")
+        elif name in open_items:
             rank[name] = len(rank)
         elif name not in closed:
             errors.append(f"order.md: names unknown item {name}")
@@ -585,6 +589,9 @@ def order_items(work: Path, items: list[dict], stages: tuple[str, ...],
 
     def key(n: str) -> tuple:
         i = open_items[n]
+        # Visit hidden prerequisites immediately so they cannot delay a listed row behind its peers.
+        if i["folder"] == "shelved":
+            return (-1, item_sort_key(n))
         tier = tiers[n]
         replan_rank, k_rank, s_rank = placement_key(i, tier, stages, kind_bands)
         return (tier, rank.get(n, float("inf")), replan_rank, k_rank, bool(waits[n]), -len(reachable(dependents, n)), s_rank, item_sort_key(n))
@@ -637,7 +644,7 @@ def table_order(work: Path, stages: tuple[str, ...], kind_bands: tuple[frozenset
         except StageError as error:
             errors.append(str(error))
     if errors:
-        open_names = {n.removesuffix(".md") for f, n in open_item_locations(work)}
+        open_names = {n.removesuffix(".md"): {"folder": folder_label(f)} for f, n in open_item_locations(work)}
         errors += read_owner_order(work, open_names, closed_names(work))[1]
         raise WorkIndexError("\n".join(errors))
     return order_items(work, items, stages, kind_bands)
@@ -645,7 +652,11 @@ def table_order(work: Path, stages: tuple[str, ...], kind_bands: tuple[frozenset
 
 def build_block(work: Path, stages: tuple[str, ...],
                 kind_bands: tuple[frozenset[str], ...] = DEFAULT_KIND_BANDS) -> str:
-    items = table_order(work, stages, kind_bands)
+    rows = table_order(work, stages, kind_bands)
+    items = [i for i in rows if i["folder"] != "shelved"]
+    shelf = [i for i in rows if i["folder"] == "shelved"]
+    listing = [f"- [Shelved](1-shelved/): {len(shelf)}"] if shelf else []
+    listing.extend(f"  - [{i['name']}]({i['path']})" for i in shelf)
     done = sum(len(entries(work, f)) for f in archive_folders(work, "3-done"))
     dropped = sum(len(entries(work, f)) for f in archive_folders(work, "4-dropped"))
     ideas_path = work / "0-ideas.md"
@@ -664,6 +675,7 @@ def build_block(work: Path, stages: tuple[str, ...],
           for n, i in enumerate(items, 1)),
         "",
         f"- [Ideas](0-ideas.md): {count}, {review_fact}",
+        *listing,
         f"- [Done](3-done/): {done}",
         f"- [Dropped](4-dropped/): {dropped}",
         END,
@@ -726,7 +738,7 @@ def owner_order_plan(work: Path, text: str, stages: tuple[str, ...],
         return False
 
     listed = sorted(rank, key=rank.get)
-    missing = set(items) - set(rank)
+    missing = {n for n, item in items.items() if item["folder"] != "shelved"} - set(rank)
     wrong_tier = set(out_of_tier_items(listed, items, tiers, waits))
     placed = [m for m in listed if m not in wrong_tier]
     to_place = missing | wrong_tier
@@ -797,6 +809,8 @@ def place_owner_order(work: Path, stages: tuple[str, ...], kind_bands: tuple[fro
         return
     text = path.read_bytes().decode("utf-8")
     placements, errors = owner_order_plan(work, text, stages, kind_bands)
+    if entries(work, "1-shelved"):
+        errors += duplicate_item_number_errors(work)
     if errors:
         raise WorkIndexError("\n".join(errors))
     if not placements:
@@ -898,27 +912,33 @@ def step_records(notes: str | None, closeout: bool) -> dict[str, list[dict]]:
     return records
 
 
-def step_record_warnings(work: Path, closeout: bool) -> list[Finding]:
-    """`--check` warnings: a malformed `Review:` or `Gate:` line in any item's step Notes."""
-    warnings = []
+def work_item_steps(work: Path, closeout: bool) -> dict[str, list[dict]]:
+    steps_by_path = {}
     for folder in list(OPEN_FOLDERS) + archive_folders(work, "3-done") + archive_folders(work, "4-dropped"):
         for name in entries(work, folder):
             rel = f"{folder}/{name}/plan.md" if (work / folder / name).is_dir() else f"{folder}/{name}"
-            if not (work / rel).is_file():
-                continue
-            for number, step in enumerate(parse_steps(read_text(work / rel), closeout), 1):
-                for key, (label, _, fields, form) in STEP_RECORDS.items():
-                    if not closeout:
-                        form = form.replace(" at <base>..<commit>", "").replace(" [(tree <tree>)]", "")
-                    for record in step.get(key, []):
-                        if record[fields[0]] is None:
-                            warnings.append(Finding((f"steps have a malformed {label}: line in their Notes", f"write `{form}`"),
-                                                    f"{item_name(rel)} step {number}", rel,
-                                                    f"step {number} has a malformed {label}: line; write `{form}`"))
+            if (work / rel).is_file():
+                steps_by_path[rel] = parse_steps(read_text(work / rel), closeout)
+    return steps_by_path
+
+
+def step_record_warnings(steps_by_path: dict[str, list[dict]], closeout: bool) -> list[Finding]:
+    """`--check` warnings: a malformed `Review:` or `Gate:` line in any item's step Notes."""
+    warnings = []
+    for rel, steps in steps_by_path.items():
+        for number, step in enumerate(steps, 1):
+            for key, (label, _, fields, form) in STEP_RECORDS.items():
+                if not closeout:
+                    form = form.replace(" at <base>..<commit>", "").replace(" [(tree <tree>)]", "")
+                for record in step.get(key, []):
+                    if record[fields[0]] is None:
+                        warnings.append(Finding((f"steps have a malformed {label}: line in their Notes", f"write `{form}`"),
+                                                f"{item_name(rel)} step {number}", rel,
+                                                f"step {number} has a malformed {label}: line; write `{form}`"))
     return warnings
 
 
-LIFECYCLE = re.compile(r"(?:^|/)(1-(?:planned|drafts|ready)|2-active|3-done|4-dropped)/")
+LIFECYCLE = re.compile(r"(?:^|/)(1-(?:planned|shelved|drafts|ready)|2-active|3-done|4-dropped)/")
 
 
 def step_key(line: str) -> str | None:
@@ -1215,7 +1235,7 @@ def item_header_findings(work: Path) -> tuple[list[Finding], list[tuple[str, str
 
 def local_state(folder: str, text: str) -> str:
     label = folder_label(folder)
-    if label in ("done", "dropped"):
+    if label in ("shelved", "done", "dropped"):
         return label
     if re.search(r"^Waiting on owner:", text, re.M):
         return "waiting-on-owner"
@@ -1309,22 +1329,27 @@ def print_ideas_reminder(work: Path) -> None:
     print(f"{subject} {status}; run /bc-work-sync")
 
 
-def open_work_data(work: Path, items: list[dict], stages: tuple[str, ...]) -> None:
+def open_work_data(work: Path, items: list[dict], stages: tuple[str, ...]) -> tuple[str, str] | None:
     open_items = [item for item in items if item["folder"] not in ("done", "dropped")]
-    open_names = {item["name"] for item in open_items}
+    open_names = {item["name"]: item for item in open_items}
     closed = closed_names(work)
-    done_names = {name for name, folder in closed.items() if folder == "3-done"} - open_names
+    done_names = {name for name, folder in closed.items() if folder == "3-done"} - open_names.keys()
     try:
         order, _ = read_owner_order(work, open_names, closed)
     except (OSError, UnicodeDecodeError):
         order = {}
     ranks = {}
-    if (work / "0-ideas.md").is_file():
-        try:
-            rows = table_order(work, stages, read_kind_order(work.resolve().parent))
-            ranks = {item["name"]: rank for rank, item in enumerate(rows, 1)}
-        except (WorkIndexError, OSError, UnicodeDecodeError, RecursionError):
-            pass  # The JSON graph remains readable when the Markdown table cannot be ordered.
+    ordering_error = None
+    if open_items:
+        if not (work / "0-ideas.md").is_file():
+            ordering_error = ("0-ideas.md", "0-ideas.md: missing")
+        else:
+            try:
+                rows = table_order(work, stages, read_kind_order(work.resolve().parent))
+                rows = [row for row in rows if row["folder"] != "shelved"]
+                ranks = {item["name"]: rank for rank, item in enumerate(rows, 1)}
+            except (WorkIndexError, OSError, UnicodeDecodeError, RecursionError) as error:
+                ordering_error = ("README.md", str(error))
     outgoing = {}
     for item in open_items:
         raw = item["header"]["blocked_by"]
@@ -1341,12 +1366,14 @@ def open_work_data(work: Path, items: list[dict], stages: tuple[str, ...]) -> No
         item["unblocks"] = [dependent for dependent in dependents[name] if dependent != name]
         item["order"] = order[name] + 1 if name in order else None
         item["rank"] = ranks.get(name)
+    return ordering_error
 
 
-def work_data(work: Path, stages: tuple[str, ...], closeout: bool, *, no_history: bool = False) -> dict:
+def work_data(work: Path, stages: tuple[str, ...], policy: CloseoutPolicy | None, *, no_history: bool = False) -> dict:
+    closeout = policy is not None
     folders = list(OPEN_FOLDERS) + archive_folders(work, "3-done") + archive_folders(work, "4-dropped")
     items = [item_data(work, f, n, closeout) for f in sorted(folders, key=lambda f: (f.split("/")[0], f)) for n in entries(work, f)]
-    open_work_data(work, items, stages)
+    ordering_error = open_work_data(work, items, stages)
     head = branch = None
     if not no_history:
         work_history(work, items)
@@ -1354,11 +1381,21 @@ def work_data(work: Path, stages: tuple[str, ...], closeout: bool, *, no_history
         branch = git_output(work, "symbolic-ref", "--quiet", "--short", "HEAD").strip() or None
     ideas, reviewed, reviewed_count = read_ideas(work)
     warnings, errors = item_header_findings(work)
-    warnings += held_by_warnings(work) + step_record_warnings(work, closeout) + spent_warnings(work)
+    if ordering_error is not None:
+        errors.append(ordering_error)
+    steps_by_path = {item["path"]: item["steps"] for item in items}
+    version = JSON_FORMAT_VERSION if uses_new_layout(work) else 1
+    if any(item["folder"] == "shelved" or item["state"] == "shelved" or
+           any(event.get(key) == "shelved" for event in item["history"] for key in ("folder", "from", "to"))
+           for item in items):
+        version = 3
+    warnings += held_by_warnings(work) + step_record_warnings(steps_by_path, closeout) + spent_warnings(work)
+    if policy and not no_history:
+        warnings += close_now_warnings(work, policy, steps_by_path)
     return {
         "warnings": ([{"path": w.path, "message": w.message, "severity": "warning"} for w in warnings]
                      + [{"path": path, "message": message, "severity": "error"} for path, message in errors]),
-        "format_version": JSON_FORMAT_VERSION if uses_new_layout(work) else 1,
+        "format_version": version,
         "stages": list(stages), "items": items,
         "ideas": {"count": len(ideas), "items": ideas, "last_reviewed": reviewed.isoformat() if reviewed else None,
                   "review_due": ideas_review_due(len(ideas), reviewed, reviewed_count, date.today())},
@@ -1505,7 +1542,10 @@ class Git:
         return self.run("merge-base", "--is-ancestor", ancestor, commit).returncode == 0
 
     def changed(self, *revisions: str) -> set[str]:
-        return set(filter(None, (self.out("diff", "--no-renames", "--name-only", "-z", *revisions, "--") or "").split("\0")))
+        paths = self.out("diff", "--no-renames", "--name-only", "-z", *revisions, "--")
+        if paths is None:
+            raise WorkIndexError(f"cannot read git diff for {' '.join(revisions)}")
+        return set(filter(None, paths.split("\0")))
 
 
 def closeout_boundary(git: Git, configured: str | None) -> tuple[str, str] | None:
@@ -1533,9 +1573,18 @@ def closeout_boundary(git: Git, configured: str | None) -> tuple[str, str] | Non
     return boundary, prefix.strip()
 
 
-def closeouts(git: Git, boundary: str, prefix: str, work: Path) -> list[tuple[str, str | None]]:
-    """(item path from the repository root, closeout commit or None when pending) for each item now in
-    3-done/ whose latest move there came after the boundary or is not committed yet."""
+class Closeout(NamedTuple):
+    path: str
+    commit: str | None
+    evidence_blob: str | None
+    archived_together: bool = False
+
+
+def closeouts(git: Git, boundary: str, prefix: str, work: Path, head: str) -> list[Closeout]:
+    """Find the latest transition into done after rollout and the archived evidence now in HEAD.
+
+    Pending closeouts have neither a closeout commit nor a committed evidence blob.
+    """
     item_file = re.compile(rf"^{re.escape(prefix)}3-done/(?:\d{{4}}-\d{{2}}/)?({ITEM_PREFIX}[^/]+?)(?:\.md|/plan\.md)$")
     now = {}
     for folder in archive_folders(work, "3-done"):
@@ -1543,15 +1592,19 @@ def closeouts(git: Git, boundary: str, prefix: str, work: Path) -> list[tuple[st
             rel = f"{folder}/{name}/plan.md" if (work / folder / name).is_dir() else f"{folder}/{name}"
             if (work / rel).is_file():
                 now[item_name(rel)] = prefix + rel
-    committed = {m.group(1) for path in (git.out("ls-tree", "-r", "--name-only", "--full-tree", "HEAD", "--",
-                                                  f"{prefix}3-done") or "").split("\n") if (m := item_file.match(path))}
-    found: dict[str, tuple[str, str | None]] = {name: (path, None) for name, path in now.items() if name not in committed}
+    committed = {}
+    tree = git.out("ls-tree", "-rz", "--full-tree", head, "--", f"{prefix}3-done") or ""
+    for entry in tree.split("\0"):
+        metadata, _, path = entry.partition("\t")
+        if m := item_file.match(path):
+            committed[m.group(1)] = (path, metadata.split()[-1])
+    found = {name: Closeout(path, None, None) for name, path in now.items() if name not in committed}
     # Merge commits list their changes against the first parent, so a move made inside a merge counts.
-    log = git.out("log", "--format=%x01%H", "--diff-merges=first-parent", "-M", "--name-status", "--diff-filter=ADR", f"{boundary}..HEAD", "--",
+    log = git.out("log", "--format=%x01%H", "--diff-merges=first-parent", "-M", "--name-status", "--diff-filter=ADR", f"{boundary}..{head}", "--",
                   f":(top){prefix}3-done") or ""
     for chunk in log.split("\x01")[1:]:
         lines = chunk.split("\n")
-        added, removed = {}, set()
+        added, removed = set(), set()
         for line in lines[1:]:
             fields = line.split("\t")
             if len(fields) < 2:
@@ -1559,17 +1612,42 @@ def closeouts(git: Git, boundary: str, prefix: str, work: Path) -> list[tuple[st
             if fields[0][:1] in "DR" and (m := item_file.match(fields[1])):
                 removed.add(m.group(1))
             if fields[0][:1] in "AR" and (m := item_file.match(fields[-1])):
-                added[m.group(1)] = fields[-1]
-        for name, path in added.items():
-            if name not in removed and name in now and name in committed:
-                found.setdefault(name, (path, lines[0].strip()))
-    return sorted(found.values(), key=lambda pair: item_sort_key(item_name(pair[0])))
+                added.add(m.group(1))
+        batch = added - removed
+        for name in batch & now.keys() & committed.keys():
+            path, blob = committed[name]
+            found.setdefault(name, Closeout(path, lines[0].strip(), blob, len(batch) > 1))
+    return sorted(found.values(), key=lambda closeout: item_sort_key(item_name(closeout.path)))
 
 
 def latest_record(records: list[dict]) -> dict | None:
     """The latest-dated record (the later line on a tie); undated (malformed) records only when none is dated."""
     ranked = sorted(enumerate(records), key=lambda pair: (pair[1].get("date") or "", pair[0]))
     return ranked[-1][1] if ranked else None
+
+
+def passed_full_gate(record: dict, policy: CloseoutPolicy) -> bool:
+    return record["result"] == "pass" and record["command"] == policy.full_gate
+
+
+def close_now_warnings(work: Path, policy: CloseoutPolicy, steps_by_path: dict[str, list[dict]]) -> list[Finding]:
+    reviews = {}
+    for path, steps in steps_by_path.items():
+        if path.startswith("2-active/") and steps and all(step["checked"] for step in steps):
+            review = latest_record([record for step in steps for record in step["review"]])
+            if review and review["result"] == "approved" and review.get("commit"):
+                reviews[path] = review["commit"]
+    if not reviews:
+        return []
+
+    git = Git(work)
+    gate_refs = {gate["commit"] for steps in steps_by_path.values() for step in steps for gate in step["gate"]
+                 if passed_full_gate(gate, policy)}
+    gates = {commit for ref in sorted(gate_refs) if (commit := git.commit(ref))}
+    message = "close it now: later merges will make its review stale"
+    return [Finding(("active items are covered by a passing full gate", message), item_name(path), path, message)
+            for path, ref in reviews.items()
+            if gates and (end := git.commit(ref)) and any(git.reaches(end, gate) for gate in gates)]
 
 
 def gate_changed_paths(git: Git, gate: str, final: str, policy: CloseoutPolicy) -> set[str]:
@@ -1599,35 +1677,83 @@ def gate_changed_paths(git: Git, gate: str, final: str, policy: CloseoutPolicy) 
     return changed - (candidates & release_paths)
 
 
-def closeout_errors(git: Git, path: str, closeout: str | None, prefix: str, policy: CloseoutPolicy) -> list[str]:
+def sibling_coverage(git: Git, steps: list[dict], final: str) -> dict[str, set[str]]:
+    """Paths in the approved net diff, indexed by commits inside its range."""
+    coverage = {}
+    rejected = {git.commit(r["commit"]) for step in steps for r in step["review"]
+                if r["result"] == "changes requested" and r.get("commit")}
+    for step in steps:
+        review = latest_record(step["review"])
+        if not review or review["result"] != "approved" or not review.get("base"):
+            continue
+        if any(not r["result"] for r in step["review"]):
+            continue  # An undated malformed verdict could supersede this approval.
+        base, end = git.commit(review["base"]), git.commit(review["commit"])
+        if not base or not end or end in rejected or not git.reaches(base, end) or not git.reaches(end, final):
+            continue
+        paths = git.changed(base, end)
+        for commit in (git.out("rev-list", f"{base}..{end}") or "").split():
+            coverage.setdefault(commit, set()).update(paths)
+    return coverage
+
+
+def stale_review_paths(git: Git, reviewed: set[str], end: str, final: str, policy: CloseoutPolicy,
+                       siblings: list[dict[str, set[str]]]) -> set[str]:
+    if not reviewed or end == final:
+        return set()
+    history = git.out("log", "--format=%H%x00%P%x00%s", f"{end}..{final}")
+    if history is None:
+        return reviewed
+    stale = set()
+    for line in history.split("\n"):
+        if not line:
+            continue
+        commit, parent_text, subject = line.split("\0", 2)
+        parents = parent_text.split()
+        if not parents:
+            return reviewed
+        # A merge may land the reviewed branch unchanged as its second parent.
+        # Compare from the reviewed side; never lend sibling credit to a merge.
+        parent = parents[0]
+        if len(parents) > 1:
+            parent = next((p for p in parents if git.reaches(end, p)), parent)
+        touched = git.changed(parent, commit)
+        if len(parents) == 1:
+            if policy.release_subject and policy.release_subject.fullmatch(subject) and touched <= policy.release_paths:
+                continue
+            for sibling in siblings:
+                touched -= sibling.get(commit, set())
+        stale |= reviewed & touched
+    return stale
+
+
+def closeout_errors(git: Git, closeout: Closeout, prefix: str, policy: CloseoutPolicy,
+                    final: str, steps: list[dict], siblings: list[dict[str, set[str]]]) -> list[str]:
     """Why one item's closeout lacks evidence covering its final code; empty when it is covered."""
-    where = f"closeout {closeout[:12]}" if closeout else "pending closeout"
+    path, closeout_commit = closeout.path, closeout.commit
+    where = f"closeout {closeout_commit[:12]}" if closeout_commit else "pending closeout"
     label = f"{path} ({where})"
-    if closeout:
-        text = git.out("show", f"{closeout}:{path}") or ""
-        final = closeout
-    else:
-        top = Path((git.out("rev-parse", "--show-toplevel") or ".").strip())
-        text = read_text(top / path)
-        final = "HEAD"
 
     def code(paths: set[str]) -> list[str]:
         return sorted(p for p in paths if p not in policy.ignored_paths and (
             p in policy.tested_markdown or not (p.startswith(prefix) or p.endswith(".md"))
             or p.endswith(".md") and p.rpartition("/")[0] in policy.tested_markdown_folders))
 
-    if not closeout:
+    if not closeout_commit:
         status = git.out("status", "--porcelain", "-z", "--untracked-files=all", "--no-renames") or ""
         dirty = code({entry[3:] for entry in status.split("\0") if len(entry) > 3})
         if dirty:
             return [f"{label} has uncommitted changes on code paths ({', '.join(dirty)}); commit them and record evidence for that commit"]
     records: dict[str, list[dict]] = {"review": [], "gate": [], "base": []}
-    for step in parse_steps(text, closeout=True):
+    for step in steps:
         for key in records:
             records[key] += step.get(key, [])
     review, gate, base_record = (latest_record(records[key]) for key in ("review", "gate", "base"))
-    review_form, gate_form = STEP_RECORDS["review"][3], STEP_RECORDS["gate"][3]
-    malformed = [f"{label}: malformed {name}: line `{record['text']}`; write `{form}`"
+    review_form = STEP_RECORDS["review"][3]
+    gate_form = STEP_RECORDS["gate"][3].replace("<pass | fail> <command>", f"pass {policy.full_gate}")
+    gate_hint = f"write `{gate_form}` on an indented line in the step's Notes"
+    malformed = [f"{label}: malformed {name}: line `{record['text']}`; "
+                 + (gate_hint if key == 'gate' else f"write `{form}`")
                  for key, (name, _, fields, form) in STEP_RECORDS.items() for record in records[key] if record[fields[0]] is None]
     if malformed:
         return malformed
@@ -1641,20 +1767,26 @@ def closeout_errors(git: Git, path: str, closeout: str | None, prefix: str, poli
     source = f"Review: {review['text']}" if review else f"Base: {base_record['text']}"
     if base is None:
         return [f"{label}: base {base_text} in `{source}` does not resolve to one commit"]
+    if base == closeout_commit:
+        return [f"{label}: base {base_text} in `{source}` must precede the closeout"]
     if not git.reaches(base, final):
         return [f"{label}: base {base_text} in `{source}` is not reachable from the closeout"]
     changed = code(git.changed(base, final))
-    if not changed:
+    # Preserve the single-item net-diff shortcut. Reopening a sibling must not
+    # turn an archived batch into a single-item closeout and hide a revert.
+    if not changed and not (siblings or closeout.archived_together):
+        return []
+    end = git.commit(review["commit"]) if review else None
+    if not changed and (not end or not git.reaches(end, final) or not code(git.changed(base, end))):
         return []
     errors = []
     shown = ", ".join(changed[:5]) + (", …" if len(changed) > 5 else "")
     if review is None:
         errors.append(f"{label} changes code paths ({shown}) but has no Review: line; write `{review_form}`")
-    if gate is None:
-        errors.append(f"{label} changes code paths ({shown}) but has no Gate: line; write `{gate_form}`")
+    if changed and gate is None:
+        errors.append(f"{label} changes code paths ({shown}) but has no Gate: line; {gate_hint}")
     if review is not None:
         line = f"`Review: {review['text']}`"
-        end = git.commit(review["commit"])
         if review["result"] != "approved":
             errors.append(f"{label}: latest Review: line is not an approval: {line}")
         elif end is None:
@@ -1664,16 +1796,16 @@ def closeout_errors(git: Git, path: str, closeout: str | None, prefix: str, poli
         else:
             conflicting = [r for r in records["review"] if r["result"] == "changes requested" and r.get("commit")
                            and git.commit(r["commit"]) == end]
-            stale = sorted(set(code(git.changed(base, end))) & git.changed(end, final))
+            stale = sorted(stale_review_paths(git, set(code(git.changed(base, end))), end, final, policy, siblings))
             if conflicting:
                 errors.append(f"{label}: conflicting records name {review['commit']}: `Review: {conflicting[0]['text']}` against {line}")
             elif stale:
                 errors.append(f"{label}: review is stale: {', '.join(stale)} changed after it: {line}")
-    if gate is not None:
+    if changed and gate is not None:
         line = f"`Gate: {gate['text']}`"
         commit = git.commit(gate["commit"]) if gate["commit"] else None
-        if gate["result"] != "pass" or gate["command"] != policy.full_gate:
-            errors.append(f"{label}: latest Gate: line is not a passing full gate (`pass {policy.full_gate}`): {line}")
+        if not passed_full_gate(gate, policy):
+            errors.append(f"{label}: latest Gate: line is not a passing full gate: {line}; {gate_hint}")
         elif commit is None:
             errors.append(f"{label}: {gate['commit']} does not resolve to one commit: {line}")
         elif not git.reaches(commit, final):
@@ -1700,7 +1832,7 @@ def closeout_evidence(work: Path, policy: CloseoutPolicy, config_bytes: bytes) -
                             "closeout evidence check skipped: no git history with the rollout boundary here "
                             "(configured boundary not found, single-commit snapshot, shallow clone or not a git repository); run --check in a full clone")]
     boundary, prefix = found
-    # A cached verdict depends on the code and project policy as well as the closeout commit.
+    # Unrelated later commits don't change either the proof endpoint or the archived evidence blob.
     script = Path(__file__).read_bytes()
     cache_version = hashlib.sha256(script + b"\0" + config_bytes).hexdigest()
     cache_path = (git.out("rev-parse", "--git-path", CLOSEOUT_CACHE) or "").strip()
@@ -1712,15 +1844,39 @@ def closeout_evidence(work: Path, policy: CloseoutPolicy, config_bytes: bytes) -
         cached = set()
     passed = set()
     errors = []
-    for path, closeout in closeouts(git, boundary, prefix, work):
-        key = f"{cache_version} {closeout} {path}"
-        if closeout and key in cached:
-            passed.add(key)
+    head = git.commit("HEAD")
+    if not head:
+        raise WorkIndexError("cannot resolve HEAD during closeout check")
+    snapshot = closeouts(git, boundary, prefix, work, head)
+    groups = {}
+    pending = {}
+    for closeout in snapshot:
+        groups.setdefault(closeout.commit, []).append(closeout)
+    for commit, group in groups.items():
+        # Membership and every sibling's current committed notes are part of the proof.
+        fingerprint = hashlib.sha256(repr(group).encode()).hexdigest()
+        keys = {c: f"{cache_version} {commit} {fingerprint} {c.path}" for c in group}
+        if commit and cached.issuperset(keys.values()):
+            passed.update(keys.values())
             continue
-        found_errors = closeout_errors(git, path, closeout, prefix, policy)
-        errors += found_errors
-        if closeout and not found_errors:
-            passed.add(key)
+        steps = {}
+        for c in group:
+            if c.evidence_blob:
+                text = git.out("cat-file", "blob", c.evidence_blob) or ""
+            else:
+                path = work / c.path.removeprefix(prefix)
+                text = pending[path] = read_text(path)
+            steps[c] = parse_steps(text, closeout=True)
+        coverage = {c: sibling_coverage(git, steps[c], commit or head) for c in group} if len(group) > 1 else {}
+        for c in group:
+            siblings = [paths for other, paths in coverage.items() if other != c]
+            found_errors = closeout_errors(git, c, prefix, policy, commit or head, steps[c], siblings)
+            errors += found_errors
+            if commit and not found_errors:
+                passed.add(keys[c])
+    if (any(read_text(path) != text for path, text in pending.items())
+            or snapshot != closeouts(git, boundary, prefix, work, head) or git.commit("HEAD") != head):
+        raise WorkIndexError("closeout evidence changed during check; retry")
     if cache and passed != cached:
         try:
             cache.write_text("".join(f"{line}\n" for line in sorted(passed)), encoding="utf-8")
@@ -1731,6 +1887,7 @@ def closeout_evidence(work: Path, policy: CloseoutPolicy, config_bytes: bytes) -
 
 def main(argv: list[str]) -> int:
     check = "--check" in argv
+    no_history = "--no-history" in argv
     place = "--place" in argv and not check
     paths = [arg for arg in argv if arg not in ("--check", "--json", "--verbose", "--ideas-reminder", "--place", "--no-history")]
     work = Path(paths[0]) if paths else Path(__file__).resolve().parents[2] / "work"
@@ -1742,8 +1899,8 @@ def main(argv: list[str]) -> int:
         project = work.resolve().parent
         if "--json" in argv:
             policy, _, _ = read_work_index_config(project)
-            print(json.dumps(work_data(work, read_stages(project), policy is not None,
-                                       no_history="--no-history" in argv), ensure_ascii=False, indent=2))
+            print(json.dumps(work_data(work, read_stages(project), policy, no_history=no_history),
+                             ensure_ascii=False, indent=2))
             return 0
         if place:
             place_owner_order(work, read_stages(project), read_kind_order(project))
@@ -1751,7 +1908,7 @@ def main(argv: list[str]) -> int:
         if check:
             if entries(work, "1-planned") or ((work / "1-planned").is_dir() and not uses_new_layout(work)):
                 print("work-index: legacy work/1-planned/ layout; migrate with scaffold.py --migrate-work-layout", file=sys.stderr)
-            closure_errors = closed_item_errors(work) + duplicate_item_number_errors(work)
+            closure_errors = closed_item_errors(work, no_history=no_history) + duplicate_item_number_errors(work)
         kind_bands = read_kind_order(project)
         block = build_block(work, read_stages(project), kind_bands)
         readme_path = work / "README.md"
@@ -1761,17 +1918,26 @@ def main(argv: list[str]) -> int:
             raise WorkIndexError(f"{readme_path}: missing {START} … {END} markers")
         updated = readme[:start] + block + readme[end + len(END):]
         policy, questions, config_bytes = read_work_index_config(project)
+        steps_by_path = work_item_steps(work, policy is not None) if check else {}
+        close_now = close_now_warnings(work, policy, steps_by_path) if check and policy and not no_history else []
+        print_warnings(close_now, verbose=True)
         if policy:
+            covered_paths = {warning.path for warning in close_now}
             stages = read_stages(project)
             for name in entries(work, "2-active"):
                 item = read_item(work, "2-active", name, stages)
-                if item["all_steps_ticked"]:
+                if item["all_steps_ticked"] and item["path"] not in covered_paths:
                     print(f"work-index: warning: {item['path']} has all steps ticked; move it to done", file=sys.stderr)
         if check:
             dependency_errors, dependency_warnings = missing_dependencies(work)
-            evidence_errors, evidence_warnings = closeout_evidence(work, policy, config_bytes) if policy else ([], [])
+            if policy and no_history:
+                evidence_errors, evidence_warnings = [], [Finding(
+                    ("closeout evidence check skipped", "run --check without --no-history"), "", None,
+                    "closeout evidence check skipped: --no-history makes no git calls; run --check without it")]
+            else:
+                evidence_errors, evidence_warnings = closeout_evidence(work, policy, config_bytes) if policy else ([], [])
             header_warnings, header_errors = item_header_findings(work)
-            print_warnings(unplanned_items(work) + held_by_warnings(work) + step_record_warnings(work, policy is not None)
+            print_warnings(unplanned_items(work) + held_by_warnings(work) + step_record_warnings(steps_by_path, policy is not None)
                            + spent_warnings(work) + header_warnings + dependency_warnings + evidence_warnings, "--verbose" in argv)
             if questions:
                 for warning in closed_item_question_warnings(work, *questions):

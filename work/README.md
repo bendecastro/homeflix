@@ -3,6 +3,7 @@
 The pipeline of work items. The folder an item sits in is its status:
 
 - [`0-ideas.md`](0-ideas.md): undecided ideas, one line each.
+- [`1-shelved/`](1-shelved/): decided work the owner set aside, outside planning and order.
 - [`1-drafts/`](1-drafts/): decided, not ready to start.
 - [`1-ready/`](1-ready/): fully planned, can start when blockers finish.
 - [`2-active/`](2-active/): in progress.

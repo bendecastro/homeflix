@@ -10,6 +10,7 @@ assuming a path, so change a path here when the project keeps something elsewher
 
 | Role | Path | Notes |
 | --- | --- | --- |
+| work-shelved | `work/1-shelved/` | decided work set aside by the owner, outside routine planning |
 | work-drafts | `work/1-drafts/` | decided work that is not ready to start |
 | work-ready | `work/1-ready/` | fully planned work an agent can start when its blockers are done |
 | work-active | `work/2-active/` | work in progress; several items may be active |
@@ -37,7 +38,38 @@ A work item is one feature or plan. Template: [templates/work-item.md](templates
 
 - **The folder is the status.** Move an item between stage folders with `git mv`, in the
   same commit as the work that changes its state. Why: the tree then always shows what is
-  planned, active, done and dropped, with nothing else to keep in step.
+  shelved, planned, active, done and dropped, with nothing else to keep in step.
+- **Only the owner can set drafts aside.** On an explicit instruction to shelve one draft
+  or a specified set, move only those unclaimed drafts to work-shelved (`work/1-shelved/`).
+  Refuse every other source, including ready and active. Suggest, never infer from age,
+  stage, blockers, deferral, waits or replanning. Shelved items still reserve their numbers
+  and block dependants but are outside order, planning and drain, even on an empty queue.
+  Listing, discussion and references change nothing. Restore only on an owner request to
+  restore or plan that specific item: return it to drafts, then only for a plan request
+  follow normal planning and review. Restore never clears a hold or authorizes a build.
+  Why: a blocked or aging draft may still belong in the owner’s next planning batch.
+- **Before each move to or from the shelf, stop without writes on any failed check:**
+  - Run `grep -qF '1-shelved' .bc-agent/scripts/work_index.py`. Upgrade first if it fails.
+  - To shelve, read `git show HEAD:.bc-agent/shelf-readers.md`, never the working copy or
+    deployments. Require `Shelf readers verified: v3` (the post-move version, even on first
+    use), a verification date and either an explicit inventory finding no readers or deployed
+    reader versions with fixture evidence for each of legacy, populated and restored-history
+    payloads. Missing, blank or mismatched is a stop. Why: a reader may reject the new state.
+  - Refresh after offline work. Check the current checkout, not a cached index: verify one
+    identity, expected path, unchanged scope, blockers and ownership. Reconcile stale order
+    or partial moves against history first; report ambiguity, never merge or overwrite copies.
+  - Require no `Held by:` line, planning worktree, live session on the item or outstanding
+    `refs/heads/bc-drain-claims/item-<slug>` where remote claims apply (slug includes number).
+    Only if sessions cannot be listed, substitute clean Git evidence for that check: no
+    competing worktree, branch or activation commit. Even a parked draft can retain a claim
+    through batch push. Never clear one. Stop on stale or uncertain ownership until the
+    responsible driver confirms release and all checks pass again.
+    Why: moving a claimed draft can leave another driver working from a stale copy.
+- **Move the file or entire folder with its history**, preserving name, contents and holds.
+  Fix live links. Remove only its own `work/order.md` entry on shelving; on return run
+  `python3 .bc-agent/scripts/work_index.py --place`. Regenerate the index, run `--check`
+  and publish move, links, order and index together.
+  Why: shelving changes where the same item lives, not its identity or history.
 - **No `Status:` line in an item.** Why: a written status can disagree with the folder.
 - **Finished items go into `work/3-done/<year>-<month>/`** (for example `work/3-done/2026-03/`);
   create the month folder when it is missing, and never put an item directly in `3-done/`.
